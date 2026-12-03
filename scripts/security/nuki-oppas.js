@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * NUKI OPPASHERKENNING V1.0
+ * NUKI OPPASHERKENNING V1.1
  * ============================================================
  *
  * Doel:
@@ -28,12 +28,13 @@
  * Argument:
  * - geen      -> controleren en zo nodig Killswitch aan
  * - dryrun    -> alleen loggen, niets schakelen
+ * - diagnose  -> laatste 8 logregels van Nuki Web tonen
  */
 
 const CFG = {
 
   version:
-    '1.0',
+    '1.1',
 
   /*
    * Namen van de keypadcodes / autorisaties in Nuki.
@@ -79,10 +80,14 @@ const CFG = {
 };
 
 
-const dryRun =
+const argument =
   String(
     Array.isArray(args) ? args[0] : (args ?? '')
-  ).trim().toLowerCase() === 'dryrun';
+  ).trim().toLowerCase();
+
+const dryRun =
+  argument === 'dryrun' ||
+  argument === 'diagnose';
 
 
 function localTime(date = new Date()) {
@@ -204,6 +209,21 @@ if (!token) {
   return { success: false, reason: 'geen token' };
 }
 
+function describeEntry(e) {
+  const time = Date.parse(e?.date);
+  const age = Number.isFinite(time) ? Math.round((Date.now() - time) / 1000) : null;
+  return `${Number.isFinite(time) ? localTime(new Date(time)) : '??'} ` +
+    `(${age === null ? '?' : age + ' s geleden'}) | "${String(e?.name || '').trim() || 'onbekend'}" | ` +
+    `action=${e?.action} trigger=${e?.trigger} source=${e?.source ?? '-'} state=${e?.state ?? '-'}`;
+}
+
+if (argument === 'diagnose') {
+  const entries = await fetchLog(token);
+  log(`DIAGNOSE | ${entries.length} logregels ontvangen van Nuki Web`);
+  entries.slice(0, 8).forEach((e, i) => log(`  ${i + 1}. ${describeEntry(e)}`));
+  return { success: true, version: CFG.version, diagnose: entries.slice(0, 8) };
+}
+
 const lastProcessedId = global.get(CFG.stateKey) || null;
 let result = { success: true, version: CFG.version, matched: null, killswitchChanged: false };
 
@@ -213,7 +233,11 @@ for (let attempt = 1; attempt <= CFG.attempts; attempt++) {
   const found = latestUnlock(entries, lastProcessedId);
 
   if (!found) {
-    log(`Poging ${attempt}/${CFG.attempts} | nog geen recente ontgrendeling in Nuki Web`);
+    const newest = entries.find(e => CFG.unlockActions.includes(Number(e?.action)));
+    log(
+      `Poging ${attempt}/${CFG.attempts} | nog geen recente ontgrendeling in Nuki Web` +
+      (newest ? ` | laatste: ${describeEntry(newest)}` : ` | geen ontgrendeling in de laatste ${entries.length} regels`)
+    );
     if (attempt < CFG.attempts) await wait(CFG.waitBetweenMs);
     continue;
   }
