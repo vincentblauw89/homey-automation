@@ -2,6 +2,14 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Nuki Oppasherkenning - 1.2.0 - 2026-12-03
+
+### Fixed
+
+- Het verzamel-endpoint `/smartlock/log` gaf 0 regels terug. Het script haalt
+  nu eerst de sloten op (`/smartlock`) en daarna per slot het log.
+- `diagnose` toont welke sloten het token ziet en vergelijkt beide endpoints.
+
 ## Nuki Oppasherkenning - 1.1.0 - 2026-12-03
 
 ### Added
