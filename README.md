@@ -9,12 +9,14 @@ Version-controlled production automation for Homey Pro.
 | Sensibo Climate Controller | 14.3.0 | Production |
 | Airzone Controller | 2.4.0 | Production |
 | Eurom Werkkamers Controller | 1.3.1 | Production |
+| Nuki Oppasherkenning | 1.0.0 | Production |
 | Central Lighting Controller | 11.5.0 | Production |
 
 ## Repository structure
 
 - `scripts/climate/` - Climate automation
 - `scripts/lighting/` - Lighting automation
+- `scripts/security/` - Toegang en beveiliging
 - `docs/` - Documentation
 - `types/` - HomeyScript type definitions (VS Code IntelliSense only)
 - `tools/` - Development tools

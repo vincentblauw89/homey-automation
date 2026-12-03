@@ -1,0 +1,252 @@
+/**
+ * ============================================================
+ * NUKI OPPASHERKENNING V1.0
+ * ============================================================
+ *
+ * Doel:
+ * - Wordt de voordeur geopend met de keypadcode (of een andere
+ *   Nuki-autorisatie) van een oppas, dan zet dit script de
+ *   Killswitch (oppasmodus) automatisch aan.
+ *
+ * Waarom via Nuki Web:
+ * - De Smart Lock Ultra is via Matter aan Homey gekoppeld. Matter
+ *   meldt alleen "ontgrendeld", niet wie. Het activiteitenlog van
+ *   Nuki Web bevat wél de naam van de keypadcode.
+ *
+ * Uitvoeren:
+ * - Flow: Smart Lock Ultra ontgrendeld -> dit script.
+ * - Zelfde flow, tweede kaart met 1 minuut vertraging -> dit
+ *   script nog een keer (vangnet als Nuki Web traag synchroniseert).
+ *   Een logregel wordt nooit twee keer verwerkt.
+ *
+ * Vereist:
+ * - Nuki Web geactiveerd voor de Smart Lock Ultra.
+ * - Nuki Web API-token (web.nuki.io -> Menu -> API) met rechten
+ *   om apparaten en het activiteitenlog te lezen.
+ * - Homey Logic tekstvariabele "Nuki API token" met dat token.
+ *
+ * Argument:
+ * - geen      -> controleren en zo nodig Killswitch aan
+ * - dryrun    -> alleen loggen, niets schakelen
+ */
+
+const CFG = {
+
+  version:
+    '1.0',
+
+  /*
+   * Namen van de keypadcodes / autorisaties in Nuki.
+   * Hoofdletters maken niet uit; "Carla oppas" telt ook als Carla.
+   */
+  babysitters: [
+    'Gradarieke',
+    'Carla',
+    'Warda'
+  ],
+
+  tokenVariable:
+    'Nuki API token',
+
+  apiBase:
+    'https://api.nuki.io',
+
+  killswitchId:
+    '8289ad2c-ac79-45be-ac3d-76f2c4e8df7e',
+
+  /* Alleen logregels van de afgelopen zoveel seconden tellen. */
+  maxAgeSeconds:
+    150,
+
+  /* Nuki Web loopt soms achter: zo vaak opnieuw kijken. */
+  attempts:
+    3,
+
+  waitBetweenMs:
+    6000,
+
+  /* Nuki-acties die als "deur open" tellen: 1 unlock, 3 unlatch. */
+  unlockActions: [
+    1,
+    3
+  ],
+
+  stateKey:
+    'nuki-oppas-last-log',
+
+  timeline:
+    true
+};
+
+
+const dryRun =
+  String(
+    Array.isArray(args) ? args[0] : (args ?? '')
+  ).trim().toLowerCase() === 'dryrun';
+
+
+function localTime(date = new Date()) {
+  return date.toLocaleTimeString('nl-NL', {
+    timeZone: 'Europe/Amsterdam',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  });
+}
+
+
+function log(message) {
+  console.log(`[${localTime()}] ${message}`);
+}
+
+
+async function timeline(text) {
+  if (!CFG.timeline) return;
+  if (dryRun) { log(`[DRY RUN] Timeline: ${text}`); return; }
+  try {
+    await Homey.flow.runFlowCardAction({
+      uri: 'homey:flowcardaction:homey:manager:notifications:create_notification',
+      id: 'homey:manager:notifications:create_notification',
+      args: { text }
+    });
+  } catch (error) {
+    log(`Timeline ERROR: ${error.message}`);
+  }
+}
+
+
+async function readToken() {
+  const variables = await Homey.logic.getVariables();
+  const wanted = CFG.tokenVariable.toLowerCase();
+  const variable = Object.values(variables || {}).find(
+    v => String(v?.name || '').trim().toLowerCase() === wanted
+  );
+  const token = String(variable?.value || '').trim();
+  return token || null;
+}
+
+
+async function fetchLog(token) {
+  let response;
+  try {
+    response = await fetch(`${CFG.apiBase}/smartlock/log?limit=15`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json'
+      }
+    });
+  } catch (error) {
+    throw new Error(`Nuki Web niet bereikbaar: ${error.message}`);
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new Error(`Nuki Web weigert het token (${response.status}); controleer token en rechten`);
+  }
+  if (!response.ok) {
+    throw new Error(`Nuki Web ${response.status}`);
+  }
+  const data = await response.json();
+  return Array.isArray(data) ? data : [];
+}
+
+
+function matchBabysitter(name) {
+  const value = String(name || '').trim().toLowerCase();
+  if (!value) return null;
+  return CFG.babysitters.find(
+    sitter => value.includes(sitter.toLowerCase())
+  ) || null;
+}
+
+
+/**
+ * Meest recente ontgrendeling binnen maxAgeSeconds die nog
+ * niet verwerkt is.
+ */
+function latestUnlock(entries, lastProcessedId) {
+  const now = Date.now();
+  const candidates = entries
+    .filter(e => CFG.unlockActions.includes(Number(e?.action)))
+    .map(e => ({ ...e, time: Date.parse(e.date) }))
+    .filter(e => Number.isFinite(e.time) && now - e.time <= CFG.maxAgeSeconds * 1000)
+    .sort((a, b) => b.time - a.time);
+  const latest = candidates[0] || null;
+  if (!latest) return null;
+  if (latest.id && latest.id === lastProcessedId) return { alreadyProcessed: true, entry: latest };
+  return { alreadyProcessed: false, entry: latest };
+}
+
+
+async function turnKillswitchOn(sitter) {
+  const device = await Homey.devices.getDevice({ id: CFG.killswitchId });
+  const isOn = device?.capabilitiesObj?.onoff?.value === true;
+  if (isOn) {
+    log(`Killswitch staat al aan`);
+    return false;
+  }
+  log(`WRITE | Killswitch: false → true`);
+  if (dryRun) return true;
+  await Homey.devices.setCapabilityValue({
+    deviceId: CFG.killswitchId,
+    capabilityId: 'onoff',
+    value: true
+  });
+  return true;
+}
+
+
+log('==============================================');
+log(`NUKI OPPASHERKENNING V${CFG.version}${dryRun ? ' | DRY RUN' : ''}`);
+log('==============================================');
+
+const token = await readToken();
+if (!token) {
+  log(`WAARSCHUWING | Logic-variabele "${CFG.tokenVariable}" ontbreekt of is leeg; niets gedaan`);
+  return { success: false, reason: 'geen token' };
+}
+
+const lastProcessedId = global.get(CFG.stateKey) || null;
+let result = { success: true, version: CFG.version, matched: null, killswitchChanged: false };
+
+for (let attempt = 1; attempt <= CFG.attempts; attempt++) {
+
+  const entries = await fetchLog(token);
+  const found = latestUnlock(entries, lastProcessedId);
+
+  if (!found) {
+    log(`Poging ${attempt}/${CFG.attempts} | nog geen recente ontgrendeling in Nuki Web`);
+    if (attempt < CFG.attempts) await wait(CFG.waitBetweenMs);
+    continue;
+  }
+
+  const entry = found.entry;
+  const name = String(entry.name || '').trim() || 'onbekend';
+  log(`Ontgrendeling ${localTime(new Date(entry.time))} | door "${name}" | action=${entry.action} trigger=${entry.trigger} source=${entry.source ?? '-'}`);
+
+  if (found.alreadyProcessed) {
+    log('Deze ontgrendeling is al verwerkt');
+    result.reason = 'al verwerkt';
+    break;
+  }
+
+  if (!dryRun && entry.id) global.set(CFG.stateKey, entry.id);
+
+  const sitter = matchBabysitter(name);
+  result.matched = sitter;
+
+  if (!sitter) {
+    log('Geen oppas; Killswitch ongemoeid');
+    result.reason = 'geen oppas';
+    break;
+  }
+
+  const changed = await turnKillswitchOn(sitter);
+  result.killswitchChanged = changed;
+
+  if (changed) {
+    await timeline(`🔑 Oppas ${sitter} binnen via Nuki → Killswitch aan`);
+  }
+  break;
+}
+
+log(`KLAAR | oppas=${result.matched || 'geen'} | killswitch gewijzigd=${result.killswitchChanged}`);
+return result;
