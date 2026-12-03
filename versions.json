@@ -1,7 +1,7 @@
 {
   "repository": "homey-automation",
   "environment": "production",
-  "updated": "2026-11-26",
+  "updated": "2026-12-03",
   "components": {
     "sensibo": {
       "name": "Sensibo Climate Controller",
@@ -20,7 +20,7 @@
     },
     "centralLighting": {
       "name": "Central Lighting Controller",
-      "version": "11.4.0",
+      "version": "11.5.0",
       "path": "scripts/lighting/central-lighting.js"
     }
   }

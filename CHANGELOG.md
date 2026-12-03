@@ -2,6 +2,19 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Central Lighting Controller - 11.5.0 - 2026-12-03
+
+### Added
+
+- Handmatige override beneden. Verander je zelf het licht in woonkamer,
+  eetkamer of keuken (bijvoorbeeld een Hue-scène als Focus), dan blijft het
+  script van de verlichting beneden af. Hal en buiten blijven geregeld.
+- De override stopt als alle lampen beneden uit zijn, bij Slapen, als niemand
+  meer thuis is, bij Vakantie, als Koken wijzigt of na maximaal 4 uur.
+- Herkenning op aan/uit en helderheid (≥ 15%) van 13 Hue-lampen beneden; na een
+  eigen schakelactie wacht het script 90 s voor een nieuwe referentie.
+- Timeline: "✋ Beneden handmatig" en "↩️ Beneden weer automatisch (reden)".
+
 ## Central Lighting Controller - 11.4.0 - 2026-11-26
 
 ### Added

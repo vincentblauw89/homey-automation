@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * CENTRALE VERLICHTING V11.4
+ * CENTRALE VERLICHTING V11.5
  * ============================================================
  *
  * FUNCTIES
@@ -20,6 +20,19 @@
  * --------
  * HomeyScript ondersteunt geen setTimeout().
  * Daarom gebruiken we _.delay().
+ *
+ * V11.5
+ * -----
+ * - Handmatige override beneden: verander je zelf het licht in
+ *   woonkamer, eetkamer of keuken (Hue-app, schakelaar, spraak,
+ *   Cube), dan blijft het script van de verlichting beneden af.
+ *   Hal en buiten blijven gewoon geregeld.
+ * - De override stopt als alle lampen beneden uit zijn, bij Slapen,
+ *   als niemand meer thuis is, bij Vakantie, als Koken wijzigt of
+ *   na maximaal 4 uur. Daarna neemt het script het weer over.
+ * - Herkenning: het script onthoudt aan/uit en helderheid van de
+ *   lampen beneden. Na een eigen schakelactie wacht het 90 s
+ *   voordat het een nieuwe referentie vastlegt.
  *
  * V11.4
  * -----
@@ -62,7 +75,7 @@
 const CONFIG = {
 
 
-  VERSION: 11.4,
+  VERSION: 11.5,
 
 
   DEBUG: true,
@@ -85,6 +98,44 @@ const CONFIG = {
    */
   ARRIVAL_HOLD_MINUTES:
     10,
+
+
+  /*
+   * V11.5: handmatige override beneden.
+   */
+  MANUAL: {
+
+    ENABLED:
+      true,
+
+    MAX_HOURS:
+      4,
+
+    /* Na een eigen schakelactie zo lang geen nieuwe referentie. */
+    SETTLE_MS:
+      90 * 1000,
+
+    /* Helderheidsverschil (0-1) dat als handmatig telt. */
+    DIM_DELTA:
+      0.15,
+
+    /* Hue-lampen beneden (woonkamer, eetkamer, keuken). */
+    LIGHTS: {
+      'e865e259-928d-4822-a74a-ba1c04118432': 'Wandlamp bank boven',
+      '23478791-dce7-496f-8279-cb3aed452096': 'Wandlamp bank onder',
+      '6e072338-fdab-46eb-9d50-99877f9cb6c8': 'Wandlamp zuil boven',
+      '05413aaf-296d-46ff-a1e2-4c70ff4e06ae': 'Wandlamp zuil onder',
+      'ed6b5e0d-8cc7-4bcc-9bb5-96bebc6a8250': 'Klein lampje',
+      '35eac1b5-20d0-44b4-880e-3e88021b6558': 'Tafellamp boven',
+      'c0e27443-0c1e-4afa-b799-e7b9f7802528': 'Tafellamp onder',
+      '247f5156-a186-4f75-ac30-03ddfbed19d4': 'Vitrinekast',
+      '9f776049-3728-455e-84e0-45fc786882cd': 'Keuken spot 1',
+      'b5fb2101-68c1-46da-a891-077b4017c7a4': 'Keuken spot 2',
+      '44e5a1d5-fb46-46cb-99f2-34fede0a355c': 'Keuken spot 3',
+      '4635021d-5798-4e7e-9bb6-e565bd96f84e': 'Keuken spot 4',
+      '67d355c4-1023-4172-ac62-83a3d74ba4fa': 'Keuken spot 5'
+    }
+  },
 
 
   STATE_VARIABLE_ID:
@@ -396,6 +447,10 @@ function createEmptyState() {
 
 
     arrivalUntil:
+      null,
+
+
+    manual:
       null,
 
 
@@ -965,6 +1020,13 @@ function normalizeState(
     arrivalUntil:
       parsed?.arrivalUntil ||
       null,
+
+
+    manual:
+      parsed?.manual &&
+      typeof parsed.manual === 'object'
+        ? parsed.manual
+        : null,
 
 
     debounce: {
@@ -2720,6 +2782,22 @@ async function applyDownstairsMode(
 
 
 
+  if (
+    context.manualDownstairs
+  ) {
+
+
+    hold(
+      `Beneden handmatig: ${desiredMode} niet toegepast`
+    );
+
+
+
+    return false;
+  }
+
+
+
   const transition =
     getTargetTransition(
       'downstairs',
@@ -2736,6 +2814,10 @@ async function applyDownstairsMode(
 
     return false;
   }
+
+
+
+  markDownstairsActionByScript();
 
 
 
@@ -3945,6 +4027,407 @@ function applyArrival(
 
 
 
+// ============================================================
+// HANDMATIGE OVERRIDE BENEDEN (V11.5)
+// ============================================================
+
+
+function readDownstairsLights(
+  devicesRaw
+) {
+
+
+  const result = {};
+
+
+  for (const id of Object.keys(CONFIG.MANUAL.LIGHTS)) {
+
+    const device =
+      devicesRaw?.[id];
+
+    if (!device) {
+      continue;
+    }
+
+    const caps =
+      device.capabilitiesObj || {};
+
+    const dim =
+      caps.dim?.value;
+
+    result[id] = {
+
+      on:
+        caps.onoff?.value === true,
+
+      dim:
+        typeof dim === 'number' &&
+        Number.isFinite(dim)
+          ? Math.round(dim * 100) / 100
+          : null
+    };
+  }
+
+
+  return result;
+}
+
+
+
+function anyDownstairsLightOn(
+  lights
+) {
+
+  return Object.values(lights || {})
+    .some(light => light.on);
+}
+
+
+
+/**
+ * Vergelijkt de huidige lampen met de referentie.
+ * Geeft de namen van gewijzigde lampen terug.
+ */
+function changedDownstairsLights(
+  baseline,
+  current
+) {
+
+
+  const changed = [];
+
+
+  for (const [id, now] of Object.entries(current || {})) {
+
+    const before =
+      baseline?.[id];
+
+    if (!before) {
+      continue;
+    }
+
+    const onChanged =
+      before.on !== now.on;
+
+    const dimChanged =
+      now.on &&
+      before.on &&
+      before.dim !== null &&
+      now.dim !== null &&
+      Math.abs(now.dim - before.dim) >=
+        CONFIG.MANUAL.DIM_DELTA;
+
+    if (onChanged || dimChanged) {
+      changed.push(
+        CONFIG.MANUAL.LIGHTS[id] || id
+      );
+    }
+  }
+
+
+  return changed;
+}
+
+
+
+function endManualOverride(
+  reason,
+  resetTarget
+) {
+
+
+  const manual =
+    scriptState.manual;
+
+
+  info(
+    `MANUAL | override beneden beëindigd: ${reason}`
+  );
+
+
+  addTimelineItem(
+    `↩️ Beneden weer automatisch (${reason})`
+  );
+
+
+  scriptState.manual = {
+
+    active:
+      false,
+
+    baseline:
+      null,
+
+    settleUntil:
+      Date.now() +
+      CONFIG.MANUAL.SETTLE_MS
+  };
+
+
+  if (
+    resetTarget &&
+    manual?.active
+  ) {
+
+    /*
+     * Target wissen zodat het script zijn eigen stand
+     * direct opnieuw toepast.
+     */
+    scriptState.targets.downstairs =
+      null;
+  }
+}
+
+
+
+/**
+ * Bepaalt of beneden handmatig wordt bediend.
+ * Geeft true als het script beneden deze run moet overslaan.
+ */
+function processManualOverride(
+  context
+) {
+
+
+  if (
+    !CONFIG.MANUAL.ENABLED
+  ) {
+    return false;
+  }
+
+
+  const now =
+    Date.now();
+
+
+  const lights =
+    context.downstairsLights;
+
+
+  if (
+    Object.keys(lights).length === 0
+  ) {
+
+    warn(
+      'MANUAL | geen lampen beneden gevonden; override uit'
+    );
+
+    return false;
+  }
+
+
+  if (
+    !scriptState.manual ||
+    typeof scriptState.manual !== 'object'
+  ) {
+
+    scriptState.manual = {
+      active:
+        false,
+
+      baseline:
+        null,
+
+      settleUntil:
+        null
+    };
+  }
+
+
+  const manual =
+    scriptState.manual;
+
+
+  const awayMode =
+    context.presence.noOneHome &&
+    !context.killswitchOn;
+
+
+  // ---------- Lopende override ----------
+
+  if (manual.active) {
+
+    const hours =
+      (now - Date.parse(manual.startedAt)) /
+      3600000;
+
+    if (context.vacation) {
+      endManualOverride('Vakantie', true);
+      return false;
+    }
+
+    if (awayMode) {
+      endManualOverride('niemand thuis', true);
+      return false;
+    }
+
+    if (
+      context.sleeping &&
+      !context.killswitchOn
+    ) {
+      endManualOverride('Slapen', true);
+      return false;
+    }
+
+    if (
+      context.cooking !==
+      manual.cookingAtStart
+    ) {
+      endManualOverride('Koken gewijzigd', true);
+      return false;
+    }
+
+    if (
+      !anyDownstairsLightOn(lights)
+    ) {
+      endManualOverride('lampen beneden uit', false);
+      return false;
+    }
+
+    if (
+      !Number.isFinite(hours) ||
+      hours >= CONFIG.MANUAL.MAX_HOURS
+    ) {
+      endManualOverride(
+        `${CONFIG.MANUAL.MAX_HOURS} uur verstreken`,
+        true
+      );
+      return false;
+    }
+
+    hold(
+      `MANUAL | beneden handmatig sinds ` +
+      `${localTimeText(Date.parse(manual.startedAt))}; ` +
+      `script blijft eraf (max tot ` +
+      `${localTimeText(Date.parse(manual.startedAt) + CONFIG.MANUAL.MAX_HOURS * 3600000)})`
+    );
+
+    return true;
+  }
+
+
+  // ---------- Detectie ----------
+
+  if (
+    manual.settleUntil &&
+    now < manual.settleUntil
+  ) {
+
+    debug(
+      'MANUAL | wacht tot lampen na eigen actie stabiel zijn'
+    );
+
+    manual.baseline =
+      null;
+
+    return false;
+  }
+
+
+  if (
+    !manual.baseline
+  ) {
+
+    manual.baseline =
+      lights;
+
+    debug(
+      'MANUAL | referentie lampen beneden vastgelegd'
+    );
+
+    return false;
+  }
+
+
+  const changed =
+    changedDownstairsLights(
+      manual.baseline,
+      lights
+    );
+
+
+  if (
+    changed.length > 0 &&
+    anyDownstairsLightOn(lights) &&
+    !context.vacation &&
+    !awayMode &&
+    !(context.sleeping && !context.killswitchOn)
+  ) {
+
+    scriptState.manual = {
+
+      active:
+        true,
+
+      startedAt:
+        new Date(now)
+          .toISOString(),
+
+      cookingAtStart:
+        context.cooking,
+
+      baseline:
+        null,
+
+      settleUntil:
+        null
+    };
+
+    info(
+      `MANUAL | handmatige wijziging beneden: ` +
+      (changed.length > 3
+        ? `${changed.slice(0, 3).join(', ')} en ${changed.length - 3} andere`
+        : changed.join(', '))
+    );
+
+    addTimelineItem(
+      `✋ Beneden handmatig; script blijft eraf ` +
+      `(max ${CONFIG.MANUAL.MAX_HOURS} uur)`
+    );
+
+    return true;
+  }
+
+
+  /*
+   * Geen (relevante) wijziging: referentie bijwerken zodat
+   * kleine verschuivingen zich niet opstapelen.
+   */
+  manual.baseline =
+    lights;
+
+
+  return false;
+}
+
+
+
+/**
+ * Na een eigen schakelactie beneden: referentie wissen en
+ * even wachten tot de lampen stabiel zijn.
+ */
+function markDownstairsActionByScript() {
+
+
+  if (
+    !scriptState.manual ||
+    scriptState.manual.active
+  ) {
+    return;
+  }
+
+
+  scriptState.manual.baseline =
+    null;
+
+
+  scriptState.manual.settleUntil =
+    Date.now() +
+    CONFIG.MANUAL.SETTLE_MS;
+}
+
+
+
 async function buildContext() {
 
 
@@ -4052,6 +4535,12 @@ async function buildContext() {
 
 
     presence,
+
+
+    downstairsLights:
+      readDownstairsLights(
+        devicesRaw
+      ),
 
 
 
@@ -4322,6 +4811,31 @@ async function main() {
 
 
 
+  let manualDownstairs =
+    false;
+
+
+  try {
+
+    manualDownstairs =
+      processManualOverride(
+        context
+      );
+
+  } catch (error) {
+
+    warn(
+      `MANUAL | controle mislukt: ` +
+      `${error?.message || String(error)}`
+    );
+  }
+
+
+  context.manualDownstairs =
+    manualDownstairs;
+
+
+
   info(
     `PRESENCE | ` +
     `Iemand thuis=${context.presence.anyoneHome} | ` +
@@ -4582,6 +5096,10 @@ async function main() {
 
 
       arrivalAssumed,
+
+
+      manualDownstairs:
+        context.manualDownstairs,
 
 
       arrivalUntil:
