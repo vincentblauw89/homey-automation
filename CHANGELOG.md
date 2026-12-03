@@ -2,6 +2,15 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Nuki Oppasherkenning - 1.1.0 - 2026-12-03
+
+### Added
+
+- Argument `diagnose`: toont de laatste 8 logregels van Nuki Web (tijd, leeftijd,
+  naam, action/trigger/source), zonder iets te schakelen.
+- Vindt het script geen recente ontgrendeling, dan logt het de laatst bekende
+  ontgrendeling met naam en leeftijd.
+
 ## Nuki Oppasherkenning - 1.0.0 - 2026-12-03
 
 ### Added
