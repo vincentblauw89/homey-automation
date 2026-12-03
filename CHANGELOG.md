@@ -2,6 +2,23 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Nuki Oppasherkenning - 1.0.0 - 2026-12-03
+
+### Added
+
+- Nieuw script `scripts/security/nuki-oppas.js`: wordt de voordeur ontgrendeld
+  met de keypadcode van Gradarieke, Carla of Warda, dan gaat de Killswitch
+  (oppasmodus) automatisch aan, met een timeline-melding.
+- Leest wie ontgrendelde uit het activiteitenlog van Nuki Web, omdat de
+  Matter-koppeling van de Smart Lock Ultra dat niet meldt.
+- Probeert drie keer met 6 s ertussen; een tweede run na 1 minuut vangt een
+  trage Nuki Web-synchronisatie op. Een logregel wordt maar één keer verwerkt.
+
+### Requires
+
+- Nuki Web actief voor de Smart Lock Ultra en een Nuki Web API-token.
+- Homey Logic tekstvariabele `Nuki API token`.
+- Flow: Smart Lock Ultra ontgrendeld → dit script, en na 1 minuut nogmaals.
 ## Central Lighting Controller - 11.5.0 - 2026-12-03
 
 ### Added

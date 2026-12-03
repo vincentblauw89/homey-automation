@@ -22,6 +22,11 @@
       "name": "Central Lighting Controller",
       "version": "11.5.0",
       "path": "scripts/lighting/central-lighting.js"
+    },
+    "nukiOppas": {
+      "name": "Nuki Oppasherkenning",
+      "version": "1.0.0",
+      "path": "scripts/security/nuki-oppas.js"
     }
   }
 }
