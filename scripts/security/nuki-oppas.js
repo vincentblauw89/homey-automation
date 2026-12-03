@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * NUKI OPPASHERKENNING V1.1
+ * NUKI OPPASHERKENNING V1.2
  * ============================================================
  *
  * Doel:
@@ -34,7 +34,7 @@
 const CFG = {
 
   version:
-    '1.1',
+    '1.2',
 
   /*
    * Namen van de keypadcodes / autorisaties in Nuki.
@@ -131,10 +131,10 @@ async function readToken() {
 }
 
 
-async function fetchLog(token) {
+async function nukiGet(token, path) {
   let response;
   try {
-    response = await fetch(`${CFG.apiBase}/smartlock/log?limit=15`, {
+    response = await fetch(`${CFG.apiBase}${path}`, {
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json'
@@ -144,13 +144,30 @@ async function fetchLog(token) {
     throw new Error(`Nuki Web niet bereikbaar: ${error.message}`);
   }
   if (response.status === 401 || response.status === 403) {
-    throw new Error(`Nuki Web weigert het token (${response.status}); controleer token en rechten`);
+    throw new Error(`Nuki Web weigert het token voor ${path} (${response.status}); controleer token en rechten`);
   }
   if (!response.ok) {
-    throw new Error(`Nuki Web ${response.status}`);
+    throw new Error(`Nuki Web ${response.status} voor ${path}`);
   }
-  const data = await response.json();
-  return Array.isArray(data) ? data : [];
+  return response.json();
+}
+
+
+/*
+ * Het verzamel-endpoint /smartlock/log geeft bij sommige accounts
+ * niets terug; daarom per slot het log ophalen.
+ */
+async function fetchLog(token) {
+  const locks = await nukiGet(token, '/smartlock');
+  const list = Array.isArray(locks) ? locks : [];
+  const entries = [];
+  for (const lock of list) {
+    if (!lock?.smartlockId) continue;
+    const log = await nukiGet(token, `/smartlock/${lock.smartlockId}/log?limit=15`);
+    if (Array.isArray(log)) entries.push(...log);
+  }
+  entries.sort((a, b) => Date.parse(b?.date) - Date.parse(a?.date));
+  return entries;
 }
 
 
@@ -218,8 +235,14 @@ function describeEntry(e) {
 }
 
 if (argument === 'diagnose') {
+  const locks = await nukiGet(token, '/smartlock');
+  const list = Array.isArray(locks) ? locks : [];
+  log(`DIAGNOSE | ${list.length} slot(en) zichtbaar voor dit token`);
+  list.forEach(l => log(`  slot ${l.smartlockId} | "${l.name}" | type=${l.type} | accountId=${l.accountId}`));
+  const all = await nukiGet(token, '/smartlock/log?limit=15');
+  log(`DIAGNOSE | verzamel-endpoint /smartlock/log: ${Array.isArray(all) ? all.length : 0} regels`);
   const entries = await fetchLog(token);
-  log(`DIAGNOSE | ${entries.length} logregels ontvangen van Nuki Web`);
+  log(`DIAGNOSE | per slot opgehaald: ${entries.length} logregels`);
   entries.slice(0, 8).forEach((e, i) => log(`  ${i + 1}. ${describeEntry(e)}`));
   return { success: true, version: CFG.version, diagnose: entries.slice(0, 8) };
 }

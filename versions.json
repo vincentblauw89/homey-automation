@@ -25,7 +25,7 @@
     },
     "nukiOppas": {
       "name": "Nuki Oppasherkenning",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "path": "scripts/security/nuki-oppas.js"
     }
   }
