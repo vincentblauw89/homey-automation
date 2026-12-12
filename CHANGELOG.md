@@ -2,6 +2,14 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## KPN Radio - 1.2.0 - 2026-12-12
+
+### Fixed
+
+- Home als voortoets verwijderd: het startscherm negeert zendernummers.
+- Voortoets kiesbaar via het argument ("810 back", "810 ok", "810 geen") en
+  `CFG.testArgument` om in de editor te testen.
+
 ## KPN Radio - 1.1.0 - 2026-12-12
 
 ### Fixed
