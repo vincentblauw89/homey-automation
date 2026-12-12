@@ -1,0 +1,24 @@
+// Cloudflare Worker: Home Control Center (homey-api)
+// https://homey-api.vincentblauw89.workers.dev/dashboard
+//
+// Geheimen staan NIET in dit bestand. Zet ze eenmalig met:
+//   npx wrangler secret put HOMEY_CLIENT_ID
+//   npx wrangler secret put HOMEY_CLIENT_SECRET
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "homey-api",
+  "main": "worker.js",
+
+  // TODO: neem de datum over uit Cloudflare (Workers -> homey-api -> Settings -> Runtime).
+  "compatibility_date": "2026-12-01",
+
+  "workers_dev": true,
+
+  "kv_namespaces": [
+    {
+      "binding": "HOMEY_KV",
+      // TODO: ID uit Cloudflare (Storage & Databases -> KV -> namespace van homey-api).
+      "id": "VUL_HIER_HET_KV_NAMESPACE_ID_IN"
+    }
+  ]
+}

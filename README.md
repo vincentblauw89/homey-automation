@@ -12,12 +12,14 @@ Version-controlled production automation for Homey Pro.
 | Nuki Oppasherkenning | 1.2.0 | Production |
 | KPN Radio | 1.2.0 | Production |
 | Central Lighting Controller | 11.5.0 | Production |
+| Home Control Center (Cloudflare Worker) | 2.13.0 | Production |
 
 ## Repository structure
 
 - `scripts/climate/` - Climate automation
 - `scripts/lighting/` - Lighting automation
 - `scripts/security/` - Toegang en beveiliging
+- `dashboard/` - Home Control Center, Cloudflare Worker (zie `dashboard/README.md`)
 - `docs/` - Documentation
 - `types/` - HomeyScript type definitions (VS Code IntelliSense only)
 - `tools/` - Development tools
