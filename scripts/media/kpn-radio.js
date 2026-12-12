@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * KPN RADIO V1.0
+ * KPN RADIO V1.1
  * ============================================================
  *
  * Doel:
@@ -11,6 +11,12 @@
  * - Losse flowkaarten per cijfer zijn te traag: het kastje
  *   wacht maar kort op het volgende cijfer. Dit script stuurt
  *   de cijfers direct na elkaar.
+ *
+ * Meldingen (V1.1):
+ * - Stond het kastje gepauzeerd of in uitgesteld kijken, dan
+ *   verschijnt "Verder met live tv kijken?" en worden cijfers
+ *   genegeerd. Daarom eerst Home (sluit de melding); vanuit het
+ *   startscherm werkt een zendernummer direct.
  *
  * Argument:
  * - zendernummer, bijvoorbeeld 810 (standaard: CFG.defaultChannel)
@@ -23,7 +29,7 @@
 const CFG = {
 
   version:
-    '1.0',
+    '1.1',
 
   defaultChannel:
     '810',
@@ -39,6 +45,18 @@ const CFG = {
   /* Pauze tussen cijfers in ms (0 = zo snel mogelijk). */
   gapMs:
     150,
+
+  /*
+   * Toetsen vóór de cijfers, om meldingen te sluiten.
+   * Leeg maken ([]) om dit uit te zetten.
+   */
+  preKeys: [
+    'key_home'
+  ],
+
+  /* Wachttijd na de voortoetsen in ms. */
+  preWaitMs:
+    1200,
 
   /* Na de cijfers op OK drukken? */
   pressOk:
@@ -124,6 +142,19 @@ async function pressKey(key) {
 log(`KPN RADIO V${CFG.version} | ${device.name} | zender ${channel}`);
 
 const started = Date.now();
+
+for (const key of CFG.preKeys) {
+  try {
+    await pressKey(key);
+    log(`Voortoets ${key} verstuurd`);
+  } catch (error) {
+    log(`WAARSCHUWING | voortoets ${key} mislukt: ${error.message}`);
+  }
+}
+
+if (CFG.preKeys.length > 0) {
+  await wait(CFG.preWaitMs);
+}
 
 for (const digit of channel) {
   await pressKey(`key_digit_${digit}`);
