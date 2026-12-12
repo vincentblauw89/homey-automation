@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * KPN RADIO V1.1
+ * KPN RADIO V1.2
  * ============================================================
  *
  * Doel:
@@ -15,11 +15,17 @@
  * Meldingen (V1.1):
  * - Stond het kastje gepauzeerd of in uitgesteld kijken, dan
  *   verschijnt "Verder met live tv kijken?" en worden cijfers
- *   genegeerd. Daarom eerst Home (sluit de melding); vanuit het
- *   startscherm werkt een zendernummer direct.
+ *   genegeerd. Daarom eerst een voortoets om de melding te sluiten.
+ * - V1.2: Home werkt niet (startscherm negeert cijfers); standaard
+ *   geen voortoets. Te testen via het argument.
  *
  * Argument:
  * - zendernummer, bijvoorbeeld 810 (standaard: CFG.defaultChannel)
+ * - optioneel een voortoets erachter: "810 back", "810 ok",
+ *   "810 home" of "810 geen"
+ *
+ * Testen in de editor (Test heeft geen argumentveld): zet
+ * CFG.testArgument tijdelijk op bijvoorbeeld '810 back'.
  *
  * Flow:
  * - Harmony activiteit "Radio" gestart -> KPN-kastje aanzetten
@@ -29,7 +35,7 @@
 const CFG = {
 
   version:
-    '1.1',
+    '1.2',
 
   defaultChannel:
     '810',
@@ -50,9 +56,12 @@ const CFG = {
    * Toetsen vóór de cijfers, om meldingen te sluiten.
    * Leeg maken ([]) om dit uit te zetten.
    */
-  preKeys: [
-    'key_home'
-  ],
+  preKeys: [],
+
+
+  /* Alleen voor testen in de editor; daarna weer null. */
+  testArgument:
+    null,
 
   /* Wachttijd na de voortoetsen in ms. */
   preWaitMs:
@@ -73,11 +82,31 @@ function log(message) {
 
 
 const rawArg =
-  Array.isArray(args) ? args[0] : args;
+  CFG.testArgument ??
+  (Array.isArray(args) ? args[0] : args);
+
+const argText =
+  String(rawArg ?? '').toLowerCase();
 
 const channel =
-  String(rawArg ?? '').replace(/\D/g, '') ||
+  (argText.match(/\d+/) || [])[0] ||
   CFG.defaultChannel;
+
+const PRE_KEY_WORDS = {
+  back: 'key_back',
+  terug: 'key_back',
+  ok: 'key_confirm',
+  home: 'key_home',
+  geen: null,
+  none: null
+};
+
+for (const [word, key] of Object.entries(PRE_KEY_WORDS)) {
+  if (new RegExp(`\\b${word}\\b`).test(argText)) {
+    CFG.preKeys = key ? [key] : [];
+    break;
+  }
+}
 
 
 const devices =
