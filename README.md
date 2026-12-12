@@ -10,6 +10,7 @@ Version-controlled production automation for Homey Pro.
 | Airzone Controller | 2.4.0 | Production |
 | Eurom Werkkamers Controller | 1.3.1 | Production |
 | Nuki Oppasherkenning | 1.2.0 | Production |
+| KPN Radio | 1.0.0 | Production |
 | Central Lighting Controller | 11.5.0 | Production |
 
 ## Repository structure

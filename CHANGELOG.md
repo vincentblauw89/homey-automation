@@ -2,6 +2,15 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## KPN Radio - 1.0.0 - 2026-12-12
+
+### Added
+
+- Nieuw script `scripts/media/kpn-radio.js`: stuurt het KPN TV+ kastje (DIW7022)
+  via de Homey Android TV-app snel naar een radiozender. De cijfers gaan direct
+  na elkaar (150 ms), omdat losse flowkaarten te traag zijn voor de zenderinvoer.
+- Argument: zendernummer (standaard 810). Vindt het apparaat zelf.
+
 ## Nuki Oppasherkenning - 1.2.0 - 2026-12-03
 
 ### Fixed
