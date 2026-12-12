@@ -12,7 +12,7 @@ Version-controlled production automation for Homey Pro.
 | Nuki Oppasherkenning | 1.2.0 | Production |
 | KPN Radio | 1.2.0 | Production |
 | Central Lighting Controller | 11.5.0 | Production |
-| Home Control Center (Cloudflare Worker) | 2.13.0 | Production |
+| Home Control Center (Cloudflare Worker) | 2.14.0 | Production |
 
 ## Repository structure
 

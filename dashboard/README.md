@@ -25,8 +25,30 @@ Tot nu toe is de Worker in de Cloudflare-editor bewerkt. Vanaf nu is deze map de
 
 Of plak `worker.js` in de Cloudflare-editor en klik op Deploy.
 
+## Auto-kaart (V2.14)
+
+Een Cron Trigger (`*/15 * * * *`) legt elke 15 minuten de stand van de ID.7 en de
+Peblar vast in KV (`car_tracker_v1`, één sleutel, ca. 96 schrijfacties per dag).
+
+- **Verbruik**: daling van het accuniveau buiten het laden x 77 kWh (bruikbare
+  accu ID.7 Pro, `CAR.usableCapacityKwh`), gedeeld door de gereden km.
+  Stilstandverbruik (voorverwarmen) telt mee.
+- **Laden thuis**: de kWh-meter van de Peblar loopt op. Sessie klaar na 30 min stilstand.
+  Toont + % in de accu en het laadrendement.
+- **Laden onderweg**: accuniveau stijgt terwijl de Peblar stil staat. Telt niet als
+  verbruik en wordt apart getoond.
+- **Voorspeld bereik**: gewogen lineaire regressie van kWh/100 km per dag tegen de
+  buitentemperatuur van de auto (laatste 120 dagen, vanaf 5 ritdagen van 10+ km),
+  toegepast op de verwachte temperatuur van vandaag (Open-Meteo).
+
+Controle: `/api/car/debug` toont welke Homey-capabilities gekoppeld zijn;
+`/api/car/debug?sample=1` legt meteen een meting vast. `/api/car` geeft de samenvatting.
+
+Bij deployen via de Cloudflare-editor: voeg de cron toe onder
+Settings -> Triggers -> Cron Triggers.
+
 ## Endpoints
 
 `/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,
-`/api/homeys`, `/api/session`, `/api/action/*`, `/auth/login`, `/auth/callback`,
+`/api/homeys`, `/api/session`, `/api/car`, `/api/car/debug`, `/api/action/*`, `/auth/login`, `/auth/callback`,
 `/auth/status`, `/auth/logout`, `/cache/clear`.

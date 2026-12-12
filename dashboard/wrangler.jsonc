@@ -14,6 +14,11 @@
 
   "workers_dev": true,
 
+  // Auto-verbruik: elke 15 minuten de stand van ID.7 en Peblar vastleggen.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+
   "kv_namespaces": [
     {
       "binding": "HOMEY_KV",
