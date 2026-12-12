@@ -2,6 +2,13 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## KPN Radio - 1.1.0 - 2026-12-12
+
+### Fixed
+
+- Eerst Home sturen (1,2 s wachten) zodat de melding "Verder met live tv kijken?"
+  sluit; daarna pas het zendernummer. Instelbaar via `preKeys`/`preWaitMs`.
+
 ## KPN Radio - 1.0.0 - 2026-12-12
 
 ### Added
