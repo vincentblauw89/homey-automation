@@ -66,7 +66,7 @@ Na vervangen: `node tools/embed-assets.js` en `ASSET_VERSION` in `worker.js` oph
 ## Energie en extra's (V2.22)
 
 - Uurprijzen: EnergyZero (spot incl. btw) + energiebelasting 2026 + opslag
-  (`ENERGY.supplierMarkupKwh` / `supplierMarkupM3`, pas aan naar je contract).
+  (Zonneplan: `ENERGY.supplierMarkupKwh` 0,0199/kWh en `supplierMarkupM3` 0,08/m³ incl. btw).
 - Cron houdt elke 15 min P1 (stroom/gas), Peblar en verwarming bij in `energy_tracker_v1`.
 - Slim laden: `ENERGY.chargerKw` (11 kW) en `readyHour` (07:00) bepalen het venster.
 - Reistijd: zet de secret `TOMTOM_API_KEY` (gratis key via developer.tomtom.com).

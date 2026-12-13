@@ -4535,12 +4535,12 @@ const ENERGY = {
   taxM3:
     0.7268,
 
-  // Inkoopvergoeding/opslag van je leverancier incl. btw: pas aan naar je contract.
+  // Inkoopvergoeding Zonneplan incl. btw (stand augustus 2026).
   supplierMarkupKwh:
-    0.02,
+    0.0199,
 
   supplierMarkupM3:
-    0.06,
+    0.08,
 
   pricesFreshMs:
     60 * 60 * 1000,
