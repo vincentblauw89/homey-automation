@@ -2,6 +2,15 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.17.0 - 2026-12-13
+
+### Changed
+
+- Auto-kaart toont direct bruikbare waarden zolang het model nog leert:
+  verbruik en bereik bij laadlimiet afgeleid uit bereik/accu% van de auto (met ~).
+- Nieuwe regel met kilometerstand, buitentemperatuur en tijdstip van de autodata.
+- Lege velden leggen uit waarop ze wachten (aantal metingen, eerste rit).
+
 ## Home Control Center - 2.16.0 - 2026-12-13
 
 ### Changed

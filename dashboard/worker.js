@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.16
+// Cloudflare Worker with Airzone integration - Dashboard V2.17
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -4109,6 +4109,16 @@ function buildCarDashboard(tracker, sample, forecastTemperature) {
         : null
     },
 
+    // Wat de auto zelf aangeeft (bereik/accu%): bruikbaar zolang het model nog leert.
+    carEstimate:
+      finite(sample.soc) && sample.soc > 0 && finite(sample.range) && sample.range > 0
+        ? {
+            kwhPer100: round(sample.soc / 100 * CAR.usableCapacityKwh / sample.range * 100, 1),
+            rangeAtTarget: Math.round(sample.range * target / sample.soc),
+            rangeFull: Math.round(sample.range * 100 / sample.soc)
+          }
+        : null,
+
     tracking: {
       since: tracker.since,
       samples: tracker.samples,
@@ -7641,7 +7651,8 @@ footer {
 .car-hero { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; }
 .car-range { font-size:42px; font-weight:320; line-height:1; letter-spacing:-.06em; font-variant-numeric:tabular-nums; }
 .car-range-unit { color:var(--soft); font-size:15px; letter-spacing:0; }
-.car-caption { margin:4px 0 9px; color:var(--faint); font-size:10px; text-transform:uppercase; }
+.car-caption { margin:4px 0 4px; color:var(--faint); font-size:10px; text-transform:uppercase; }
+.car-info { margin:0 0 9px; color:var(--soft); font-size:11px; line-height:1.4; }
 .car-soc { text-align:right; }
 .car-soc-value { font-size:18px; font-weight:680; }
 .car-soc-bar { width:74px; height:6px; margin-top:5px; border-radius:999px; overflow:hidden; background:rgba(255,255,255,.07); }
@@ -8345,6 +8356,8 @@ footer {
       voorspeld bereik
     </div>
 
+    <div id="carInfo" class="car-info"></div>
+
     <div class="metrics">
 
       <div class="metric">
@@ -8463,7 +8476,7 @@ footer {
   </div>
 
   <div>
-    Homey Control Center V2.16 · refresh 30 sec
+    Homey Control Center V2.17 · refresh 30 sec
   </div>
 
 </footer>
@@ -9578,6 +9591,13 @@ function renderCarChart(model) {
   el("carChart").innerHTML = svg;
 }
 
+function formatCarDataTime(value) {
+  if (typeof value === "number" || /^\d{4}-\d{2}-\d{2}T/.test(String(value))) {
+    return formatShortDateTime(value);
+  }
+  return String(value);
+}
+
 function laadrendement(session, capacity) {
   if (session.where === "onderweg") return "";
   if (!(session.kwh > 0) || session.socStart === null || session.socStart === undefined ||
@@ -9624,24 +9644,54 @@ function renderCar(data) {
   el("carSoc").textContent = live.soc === null || live.soc === undefined ? "--" : formatNumber(live.soc, 0) + " %";
   el("carSocFill").style.width = Math.max(0, Math.min(100, Number(live.soc) || 0)) + "%";
 
+  var tracking = car.tracking || {};
+  var estimate = car.carEstimate || null;
+
+  var info = [];
+  if (live.odometer !== null && live.odometer !== undefined) info.push("Km-stand " + formatNumber(live.odometer, 0));
+  if (live.outside !== null && live.outside !== undefined) info.push("buiten " + formatTemperature(live.outside));
+  if (live.dataTime) info.push("auto-data " + formatCarDataTime(live.dataTime));
+  el("carInfo").textContent = info.join(" · ");
+
+  var measuring = tracking.samples
+    ? "meet sinds " + formatShortDateTime(tracking.since) + " · " + tracking.samples + (tracking.samples === 1 ? " meting" : " metingen")
+    : "wacht op eerste meting (cron)";
+
   var today = car.today || {};
-  el("carToday").textContent = formatNumber(today.km, 0) + " km";
+  el("carToday").textContent = formatNumber(today.km || 0, 0) + " km";
   el("carTodaySub").textContent = today.kwhPer100 !== null && today.kwhPer100 !== undefined
     ? formatNumber(today.kwhPer100, 1) + " kWh/100 km"
-    : formatNumber(today.kwh, 1) + " kWh";
+    : (today.km ? formatNumber(today.kwh, 1) + " kWh" : "nog geen rit");
 
   var week = car.week || {};
-  el("carWeek").textContent = week.kwhPer100 !== null && week.kwhPer100 !== undefined
-    ? formatNumber(week.kwhPer100, 1) + " kWh/100"
-    : "--";
-  el("carWeekSub").textContent = formatNumber(week.kmPerDay, 0) + " km/dag";
+  if (week.kwhPer100 !== null && week.kwhPer100 !== undefined) {
+    el("carWeek").textContent = formatNumber(week.kwhPer100, 1) + " kWh/100";
+    el("carWeekSub").textContent = formatNumber(week.kmPerDay, 0) + " km/dag";
+  } else if (estimate) {
+    el("carWeek").textContent = "~" + formatNumber(estimate.kwhPer100, 1) + " kWh/100";
+    el("carWeekSub").textContent = "schatting auto · " + measuring;
+  } else {
+    el("carWeek").textContent = "--";
+    el("carWeekSub").textContent = measuring;
+  }
 
   var month = car.month || {};
-  el("carMonth").textContent = formatNumber(month.kwhPerDay, 1) + " kWh";
-  el("carMonthSub").textContent = "thuis " + formatNumber(month.homeKwh, 0) + " · onderweg " + formatNumber(month.awayKwh, 0) + " kWh";
+  var hasMonth = (month.km || 0) > 0 || (month.homeKwh || 0) > 0 || (month.awayKwh || 0) > 0;
+  el("carMonth").textContent = hasMonth ? formatNumber(month.kwhPerDay, 1) + " kWh" : "--";
+  el("carMonthSub").textContent = hasMonth
+    ? "thuis " + formatNumber(month.homeKwh, 0) + " · onderweg " + formatNumber(month.awayKwh, 0) + " kWh"
+    : "vult zich na de eerste ritten";
 
-  el("carTarget").textContent = prediction.rangeAtTarget ? formatNumber(prediction.rangeAtTarget, 0) + " km" : "--";
-  el("carTargetSub").textContent = "laden tot " + formatNumber(live.target, 0) + " %";
+  if (prediction.rangeAtTarget) {
+    el("carTarget").textContent = formatNumber(prediction.rangeAtTarget, 0) + " km";
+    el("carTargetSub").textContent = "laden tot " + formatNumber(live.target, 0) + " % · voorspeld";
+  } else if (estimate) {
+    el("carTarget").textContent = "~" + formatNumber(estimate.rangeAtTarget, 0) + " km";
+    el("carTargetSub").textContent = "laden tot " + formatNumber(live.target, 0) + " % · volgens auto";
+  } else {
+    el("carTarget").textContent = "--";
+    el("carTargetSub").textContent = "laden tot " + formatNumber(live.target, 0) + " %";
+  }
 
   var session = car.lastSession || {};
   var sessionHtml;
