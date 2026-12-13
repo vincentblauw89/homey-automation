@@ -2,6 +2,19 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.20.0 - 2026-12-13
+
+### Changed
+
+- Snelknoppen alleen nog in het hamburgermenu (ook op desktop), als paneel rechtsboven;
+  sluit met Esc of door ernaast te klikken.
+- Geen lege ruimte meer in de bovenste kaarten: de temperatuurgrafiek vult de
+  Klimaat-kaart en de Weer-kaart heeft een grafiek van de komende 24 uur
+  (temperatuur en kans op neerslag).
+- Auto: temperatuurtrend pas vanaf 10 ritdagen, 5 °C spreiding en R² >= 0,2;
+  daarvoor rekent het voorspelde bereik met het gemeten gewogen gemiddelde
+  (stippellijn in de grafiek).
+
 ## Home Control Center - 2.19.0 - 2026-12-13
 
 ### Changed
