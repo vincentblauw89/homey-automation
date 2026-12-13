@@ -1,6 +1,7 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.15
+// Cloudflare Worker with Airzone integration - Dashboard V2.16
+// Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
 // Required Cloudflare bindings:
@@ -31,8 +32,13 @@
 // 1. CONFIGURATION
 // ============================================================
 
+// Vaste adres van het dashboard. Inloggen bij Homey (/auth/login) gebeurt
+// altijd via dit adres; deze callback moet in de Homey API-client staan.
+const PUBLIC_ORIGIN =
+  "https://home.vincentblauw.nl";
+
 const REDIRECT_URI =
-  "https://homey-api.vincentblauw89.workers.dev/auth/callback";
+  PUBLIC_ORIGIN + "/auth/callback";
 
 const HOMEY_AUTHORIZE_URL =
   "https://api.athom.com/oauth2/authorise";
@@ -5234,7 +5240,7 @@ async function buildDashboardData(env) {
 // - Quick actions wissen alleen de snelle cache (geen KV-delete meer).
 
 const DASHBOARD_EDGE_CACHE_URL =
-  new URL(REDIRECT_URI).origin + "/__cache/dashboard-v2";
+  PUBLIC_ORIGIN + "/__cache/dashboard-v2";
 
 const DASHBOARD_KV_SAVE_INTERVAL_MS =
   10 * 60 * 1000;
@@ -8457,7 +8463,7 @@ footer {
   </div>
 
   <div>
-    Homey Control Center V2.15 · refresh 30 sec
+    Homey Control Center V2.16 · refresh 30 sec
   </div>
 
 </footer>
@@ -10166,6 +10172,15 @@ export default {
     if (
       url.pathname === "/auth/login"
     ) {
+
+      // Via het oude workers.dev-adres: eerst naar het vaste adres,
+      // anders staat de state-cookie op het verkeerde domein.
+      if (url.origin !== PUBLIC_ORIGIN) {
+        return Response.redirect(
+          PUBLIC_ORIGIN + "/auth/login",
+          302
+        );
+      }
 
       return handleLogin(
         env

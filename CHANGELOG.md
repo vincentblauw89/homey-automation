@@ -2,6 +2,14 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.16.0 - 2026-12-13
+
+### Changed
+
+- Dashboard draait op https://home.vincentblauw.nl (custom domain van de Worker).
+- Homey OAuth-callback is nu `https://home.vincentblauw.nl/auth/callback`;
+  `/auth/login` via het workers.dev-adres stuurt eerst door naar het nieuwe adres.
+
 ## Home Control Center - 2.15.0 - 2026-12-13
 
 ### Changed
