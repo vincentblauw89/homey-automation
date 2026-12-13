@@ -41,6 +41,9 @@ Peblar vast in KV (`car_tracker_v1`, één sleutel, ca. 96 schrijfacties per dag
   buitentemperatuur van de auto (laatste 120 dagen, vanaf 5 ritdagen van 10+ km),
   toegepast op de verwachte temperatuur van vandaag (Open-Meteo).
 
+Geschiedenis: bij de eerste cron-run wordt 7 dagen Homey Insights ingelezen;
+opnieuw met `/api/car/backfill` (vervangt de opgeslagen auto-data).
+
 Controle: `/api/car/debug` toont welke Homey-capabilities gekoppeld zijn;
 `/api/car/debug?sample=1` legt meteen een meting vast. `/api/car` geeft de samenvatting.
 

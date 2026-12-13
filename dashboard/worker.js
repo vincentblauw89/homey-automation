@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.18
+// Cloudflare Worker with Airzone integration - Dashboard V2.19
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -3266,7 +3266,12 @@ const CAR = {
 
   // Laadsessie is klaar als de Peblar-meter zo lang niet meer oploopt.
   sessionIdleMs:
-    30 * 60 * 1000,
+    60 * 60 * 1000,
+
+  // Accu% loopt achter op de Peblar-meter: een stijging binnen deze tijd na
+  // thuisladen hoort bij die thuislaadbeurt, niet bij laden onderweg.
+  homeSocGraceMs:
+    3 * 60 * 60 * 1000,
 
   // Laden onderweg: accu% stijgt minstens zoveel zonder dat de Peblar oploopt.
   awayMinSocStep:
@@ -3636,11 +3641,12 @@ function applyCarSample(tracker, cur) {
       }
 
       tracker.active.lastIncrease = cur.t;
+      tracker.lastHomeChargeAt = cur.t;
     }
 
     if (
       tracker.active &&
-      cur.t - tracker.active.lastIncrease >= CAR.sessionIdleMs
+      cur.t - tracker.active.lastIncrease > CAR.sessionIdleMs
     ) {
       closeCarSession(tracker, cur);
     }
@@ -3652,7 +3658,8 @@ function applyCarSample(tracker, cur) {
       dSoc >= CAR.awayMinSocStep &&
       homeKwh < CAR.meterStepKwh &&
       !cur.chargerCharging &&
-      !tracker.active;
+      !tracker.active &&
+      !(tracker.lastHomeChargeAt && cur.t - tracker.lastHomeChargeAt < CAR.homeSocGraceMs);
 
     if (awayRise) {
 
@@ -4153,12 +4160,226 @@ async function runCarTracker(env) {
     return { stored: false, reason: "Auto en laadpaal niet gevonden.", sample };
   }
 
-  const tracker =
-    applyCarSample(await loadCarTracker(env), sample);
+  let tracker =
+    await loadCarTracker(env);
+
+  let backfill =
+    null;
+
+  // Eenmalig de geschiedenis uit Homey Insights inlezen.
+  if (!tracker.backfillTried) {
+    backfill = await buildTrackerFromInsights(env, devices, "last7Days");
+    tracker = backfill.tracker || tracker;
+    tracker.backfillTried = true;
+  }
+
+  tracker =
+    applyCarSample(tracker, sample);
 
   await saveCarTracker(env, tracker);
 
-  return { stored: true, samples: tracker.samples, sample };
+  return {
+    stored: true,
+    samples: tracker.samples,
+    backfill: backfill ? backfill.summary : null,
+    sample
+  };
+}
+
+
+// ---- Geschiedenis uit Homey Insights ----
+
+const CAR_INSIGHTS_STEP_MS =
+  15 * 60 * 1000;
+
+async function fetchInsightsSeries(env, deviceId, capabilityId, resolution) {
+
+  if (!deviceId || !capabilityId) {
+    return { ok: false, error: "capability onbekend", values: [] };
+  }
+
+  const uri =
+    "homey:device:" + deviceId;
+
+  // Homey Pro 2023 gebruikt het volledige log-id, oudere versies alleen de capability.
+  const candidates = [
+    uri + ":" + capabilityId,
+    capabilityId
+  ];
+
+  let lastError =
+    null;
+
+  for (const id of candidates) {
+
+    const { response } =
+      await homeyProFetch(
+        env,
+        "/api/manager/insights/log/" + uri + "/" + id + "/entry?resolution=" + encodeURIComponent(resolution)
+      );
+
+    if (!response.ok) {
+      lastError = "HTTP " + response.status;
+      await response.text();
+      continue;
+    }
+
+    const data =
+      await parseJsonResponse(response);
+
+    const raw =
+      Array.isArray(data?.values)
+        ? data.values
+        : Array.isArray(data)
+          ? data
+          : [];
+
+    const values =
+      raw
+        .map(entry => ({ t: Date.parse(entry.t), v: entry.v }))
+        .filter(entry => Number.isFinite(entry.t) && finite(entry.v))
+        .map(entry => ({ t: entry.t, v: Number(entry.v) }))
+        .sort((a, b) => a.t - b.t);
+
+    return { ok: true, id, values };
+  }
+
+  return { ok: false, error: lastError, values: [] };
+}
+
+
+function valueAt(series, time, state) {
+
+  // Laatste bekende waarde op of vóór `time` (series is gesorteerd).
+  while (state.index + 1 < series.length && series[state.index + 1].t <= time) {
+    state.index += 1;
+  }
+
+  return series[state.index] && series[state.index].t <= time
+    ? series[state.index].v
+    : null;
+}
+
+
+async function buildTrackerFromInsights(env, devices, resolution) {
+
+  const car =
+    findDeviceByNamePart(devices, CAR.deviceNames);
+
+  const charger =
+    findDeviceByNamePart(devices, CAR.chargerNames);
+
+  const wanted = {
+    soc: [car, readCap(car, CAR_CAPS.soc).id],
+    odo: [car, readCap(car, CAR_CAPS.odometer).id],
+    range: [car, readCap(car, CAR_CAPS.range).id],
+    temp: [car, readCap(car, CAR_CAPS.outside).id],
+    meter: [charger, readCap(charger, CHARGER_CAPS.meter).id]
+  };
+
+  const keys =
+    Object.keys(wanted);
+
+  const results =
+    await Promise.all(
+      keys.map(key =>
+        fetchInsightsSeries(env, wanted[key][0]?.id, wanted[key][1], resolution)
+          .catch(error => ({ ok: false, error: error.message, values: [] }))
+      )
+    );
+
+  const series = {};
+  const summary = { resolution, series: {} };
+
+  keys.forEach((key, index) => {
+    series[key] = results[index].values;
+    summary.series[key] = results[index].ok
+      ? { points: results[index].values.length, id: results[index].id }
+      : { error: results[index].error };
+  });
+
+  if (series.soc.length < 2 || series.odo.length < 1) {
+    summary.used = false;
+    summary.reason = "Te weinig Insights-data voor accuniveau of kilometerstand.";
+    return { tracker: null, summary };
+  }
+
+  const start =
+    Math.min(...keys.filter(key => series[key].length).map(key => series[key][0].t));
+
+  const end =
+    Date.now() - CAR_INSIGHTS_STEP_MS;
+
+  const tracker =
+    emptyCarTracker();
+
+  const states = {};
+  keys.forEach(key => { states[key] = { index: 0 }; });
+
+  for (let t = Math.ceil(start / CAR_INSIGHTS_STEP_MS) * CAR_INSIGHTS_STEP_MS; t <= end; t += CAR_INSIGHTS_STEP_MS) {
+    applyCarSample(tracker, {
+      t,
+      odo: valueAt(series.odo, t, states.odo),
+      soc: valueAt(series.soc, t, states.soc),
+      range: valueAt(series.range, t, states.range),
+      temp: valueAt(series.temp, t, states.temp),
+      meter: valueAt(series.meter, t, states.meter),
+      target: null,
+      carCharging: false,
+      chargerCharging: false,
+      plugged: false,
+      carChargedKwh: null
+    });
+  }
+
+  tracker.backfilledAt = Date.now();
+  tracker.backfillFrom = start;
+
+  summary.used = true;
+  summary.from = new Date(start).toISOString();
+  summary.samples = tracker.samples;
+  summary.sessions = tracker.sessions.length;
+
+  return { tracker, summary };
+}
+
+
+async function handleCarBackfill(env, url) {
+
+  try {
+
+    const resolution =
+      ["last24Hours", "last7Days", "last14Days", "last31Days"].includes(url.searchParams.get("resolution"))
+        ? url.searchParams.get("resolution")
+        : "last7Days";
+
+    const result =
+      await getManagerData(env, PATH_DEVICES);
+
+    const devices =
+      objectValues(result.data);
+
+    const backfill =
+      await buildTrackerFromInsights(env, devices, resolution);
+
+    if (!backfill.tracker) {
+      return jsonResponse({ success: false, ...backfill.summary }, 422);
+    }
+
+    const sample =
+      readCarSample(devices, houseOutsideFromDevices(devices));
+
+    const tracker =
+      applyCarSample({ ...backfill.tracker, backfillTried: true }, sample);
+
+    await saveCarTracker(env, tracker);
+
+    return jsonResponse({ success: true, ...backfill.summary, totalSamples: tracker.samples });
+
+  } catch (error) {
+
+    return jsonResponse({ success: false, error: error.message }, 500);
+  }
 }
 
 
@@ -7719,6 +7940,235 @@ body::before {
 .car-card .card-title,
 .car-card .car-range { text-shadow:0 2px 14px rgba(0,0,0,.6); }
 
+
+/* V2.19 Indeling: belangrijkste kaarten bovenaan */
+.primary-grid {
+  display:grid;
+  grid-template-columns:minmax(300px,1fr) minmax(500px,1.7fr) minmax(300px,1fr);
+  gap:14px;
+  align-items:stretch;
+  margin-bottom:18px;
+}
+.secondary-grid {
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  grid-auto-flow:row dense;
+  gap:12px;
+  align-items:start;
+}
+.primary-grid > .card,
+.secondary-grid > .card {
+  grid-column:auto !important;
+  grid-row:auto !important;
+  width:100%;
+  min-width:0;
+  margin:0;
+}
+.secondary-grid > .card { box-shadow:0 12px 32px rgba(0,0,0,.2); }
+.secondary-grid .lighting .rooms { grid-template-columns:repeat(3,minmax(0,1fr)); }
+.section-label {
+  margin:4px 2px 10px;
+  color:var(--faint);
+  font-size:10px;
+  font-weight:750;
+  letter-spacing:.13em;
+  text-transform:uppercase;
+}
+.primary-grid .climate { padding:16px 17px; }
+.primary-grid .climate .temp { font-size:clamp(48px,4vw,64px); }
+.trend-chart { margin-top:10px; }
+.trend-chart-title {
+  display:flex;
+  justify-content:space-between;
+  color:var(--faint);
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:.06em;
+  text-transform:uppercase;
+}
+.trend-chart svg { display:block; width:100%; height:auto; margin-top:5px; }
+.trend-empty { margin-top:6px; color:var(--faint); font-size:11px; }
+
+@media (max-width:1280px) {
+  .primary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .primary-grid > .weather-card { grid-column:1 / -1 !important; grid-row:1 !important; }
+  .secondary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:760px) {
+  .primary-grid { display:flex; flex-direction:column; gap:12px; }
+  .primary-grid > .weather-card { order:1; }
+  .primary-grid > .car-card { order:2; }
+  .primary-grid > .climate { order:3; }
+  .secondary-grid { grid-template-columns:1fr; }
+  .secondary-grid > .lighting { grid-column:auto !important; }
+  .secondary-grid .lighting .rooms { grid-template-columns:1fr; }
+  .quick-actions.menu-open {
+    position:fixed;
+    top:74px;
+    left:12px;
+    right:12px;
+    z-index:40;
+    max-height:calc(100vh - 90px);
+    overflow:auto;
+  }
+}
+
+
+/* V2.19 compacte opmaak voor de onderste rij */
+.secondary-grid .upstairs {
+  padding:14px 15px;
+}
+.secondary-grid .upstairs .card-header {
+  margin-bottom:8px;
+}
+.secondary-grid .upstairs .card-title {
+  font-size:17px;
+}
+.secondary-grid .upstairs .eyebrow {
+  font-size:11px;
+}
+.secondary-grid .upstairs .airzone-summary {
+  margin-bottom:8px;
+  padding:9px 10px;
+}
+.secondary-grid .upstairs .airzone-headline { font-size:13px; }
+.secondary-grid .upstairs .airzone-next { font-size:10px; }
+.secondary-grid .upstairs .airzone-zones {
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:6px;
+}
+.secondary-grid .upstairs .airzone-zone { padding:9px; }
+.secondary-grid .upstairs .airzone-name { font-size:11px; }
+.secondary-grid .upstairs .airzone-temperature { margin-top:8px; font-size:20px; }
+.secondary-grid .upstairs .airzone-target { font-size:9px; }
+.secondary-grid .upstairs .airzone-status { margin-top:6px; font-size:9px; }
+.secondary-grid .upstairs .timeline {
+  margin-top:8px;
+  padding:8px 9px;
+  max-height:48px;
+  overflow:hidden;
+  font-size:9px;
+}
+.secondary-grid .upstairs {
+  grid-column:auto !important;
+}
+.secondary-grid .brain-card {
+  padding:16px;
+}
+.secondary-grid .brain-card .brain-item {
+  padding:10px 11px;
+}
+.secondary-grid .brain-card .brain-title {
+  font-size:13px;
+}
+.secondary-grid .brain-card .brain-text {
+  font-size:12px;
+}
+.secondary-grid .brain-card .brain-item {display:grid;grid-template-columns:82px minmax(0,1fr);gap:8px;align-items:start}
+.secondary-grid .brain-card .brain-head {display:block;margin:0}
+.secondary-grid .brain-card .brain-title {display:block;margin-bottom:2px;font-size:11px}
+.secondary-grid .brain-card .brain-version {display:block;font-size:9px}
+.secondary-grid .brain-card .brain-text {min-width:0;font-size:11px;line-height:1.4}
+.secondary-grid .upstairs .airzone-zone {
+  min-width:0;
+}
+.secondary-grid .upstairs .airzone-temperature {
+  display:block;
+  margin-top:7px;
+  white-space:nowrap;
+  font-size:0;
+  line-height:1;
+  letter-spacing:0;
+}
+.secondary-grid .upstairs .airzone-temp-number {
+  display:inline;
+  color:var(--text);
+  font-size:20px;
+  font-weight:430;
+  line-height:1;
+  letter-spacing:-.04em;
+  font-variant-numeric:tabular-nums;
+}
+.secondary-grid .upstairs .airzone-temp-unit {
+  display:inline;
+  margin-left:2px;
+  color:var(--soft);
+  font-size:12px;
+  font-weight:550;
+  line-height:1;
+  vertical-align:baseline;
+  letter-spacing:0;
+}
+.secondary-grid .upstairs .airzone-target {
+  margin-top:5px;
+  white-space:nowrap;
+}
+
+.secondary-grid .lighting,
+.dashboard-right .upstairs {
+  grid-column:auto !important;
+}
+.secondary-grid .lighting {
+  padding:18px;
+}
+.secondary-grid .lighting .rooms {
+  grid-template-columns:repeat(2,minmax(0,1fr));
+}
+.secondary-grid .lighting .lighting-top {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  align-items:end;
+  gap:18px;
+  margin:4px 0 11px;
+}
+.secondary-grid .lighting .light-count {
+  display:flex;
+  align-items:baseline;
+  gap:6px;
+  min-width:0;
+  line-height:1;
+}
+.secondary-grid .lighting .light-count > span:first-child {
+  color:var(--text);
+  font-size:22px;
+  font-weight:700;
+  letter-spacing:-.04em;
+  font-variant-numeric:tabular-nums;
+}
+.secondary-grid .lighting .light-count > span:last-child {
+  color:var(--soft);
+  font-size:11px;
+  font-weight:600;
+  line-height:1.15;
+  letter-spacing:0;
+  white-space:nowrap;
+}
+.secondary-grid .lighting .lighting-mode {
+  min-width:150px;
+  text-align:right;
+}
+.secondary-grid .lighting .lighting-main {
+  color:#e9b4ff;
+  font-size:12px;
+  font-weight:800;
+  line-height:1.2;
+  letter-spacing:.02em;
+}
+.secondary-grid .lighting .lighting-sub {
+  margin-top:4px;
+  color:#8fa0b5;
+  font-size:10px;
+  font-weight:550;
+  line-height:1.25;
+  white-space:nowrap;
+}
+.secondary-grid { grid-template-columns:repeat(5,minmax(0,1fr)); }
+.secondary-grid .lighting .rooms { grid-template-columns:repeat(2,minmax(0,1fr)); }
+@media (max-width:1500px) { .secondary-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+@media (max-width:1100px) { .secondary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media (max-width:760px) { .secondary-grid { grid-template-columns:1fr; } }
+@media (max-width:760px) { .secondary-grid .lighting .rooms { grid-template-columns:1fr; } }
+
 </style>
 </head>
 
@@ -7811,48 +8261,7 @@ body::before {
   </div>
 
 </header>
-<section id="quickActions" class="quick-actions">
-  <button id="cookingAction" class="quick-action cooking" type="button">
-    <span class="quick-icon">🍳</span><span class="quick-copy"><span class="quick-title">Koken</span><span class="quick-sub">Keuken · Koken scène</span></span><span id="cookingState" class="quick-state">Start</span>
-  </button>
-  <button id="sleepAction" class="quick-action sleep" type="button">
-    <span class="quick-icon">🌙</span><span class="quick-copy"><span class="quick-title">Welterusten</span><span class="quick-sub">Nachtmodus</span></span><span id="sleepState" class="quick-state">Start</span>
-  </button>
-  <button id="allOffAction" class="quick-action alloff" type="button">
-    <span class="quick-icon">💡</span><span class="quick-copy"><span class="quick-title">Alles uit</span><span class="quick-sub">Opdracht · centrale verlichting</span></span><span id="allOffState" class="quick-state">Start</span>
-  </button>
-  <button id="autoResumeAction" class="quick-action auto" type="button">
-    <span class="quick-icon">♻️</span><span class="quick-copy"><span class="quick-title">Automatisch</span><span class="quick-sub">Overrides stoppen</span></span><span id="autoResumeState" class="quick-state">Auto</span>
-  </button>
-  <button id="killswitchAction" class="quick-action killswitch" type="button">
-    <span class="quick-icon">⏻</span><span class="quick-copy"><span class="quick-title">Killswitch</span><span class="quick-sub">Philips Hue plug</span></span><span id="killswitchState" class="quick-state">--</span>
-  </button>
-  <button id="radioAction" class="quick-action radio" type="button">
-    <span class="quick-icon">📻</span><span class="quick-copy"><span class="quick-title">Radio</span><span class="quick-sub">Harmony Radio</span></span><span id="radioState" class="quick-state">--</span>
-  </button>
-  <button id="comfortBoostAction" class="quick-action boost" type="button">
-    <span class="quick-icon">🔥</span><span class="quick-copy"><span class="quick-title">Comfort boost</span><span class="quick-sub">+0,5 °C · 60 minuten</span></span><span id="comfortBoostState" class="quick-state">Start</span>
-  </button>
-  <button id="vacationAction" class="quick-action vacation" type="button">
-    <span class="quick-icon">🏖️</span><span class="quick-copy"><span class="quick-title">Vakantie</span><span class="quick-sub">Failsafe en vakantielicht</span></span><span id="vacationState" class="quick-state">--</span>
-  </button>
-</section>
-<div id="actionMessage" class="action-message"></div>
-
-
-<section
-  id="statusStrip"
-  class="status-strip"
-></section>
-
-<section
-  id="warnings"
-  class="warnings"
-  hidden
-></section>
-
-<section class="dashboard-columns">
-  <div class="dashboard-column dashboard-left">
+<section class="primary-grid">
 <article class="card climate">
 
     <div class="card-header">
@@ -7920,6 +8329,14 @@ body::before {
     </div>
 
     <div id="climateContext" class="climate-context"></div>
+
+    <div class="trend-chart">
+      <div class="trend-chart-title">
+        <span>Temperatuurverloop</span>
+        <span id="trendChartRange">--</span>
+      </div>
+      <div id="climateTrendChart"></div>
+    </div>
 
     <div class="metrics">
 
@@ -8005,6 +8422,306 @@ body::before {
 
   </article>
 
+<article class="card weather-card">
+    <div class="card-header">
+      <div>
+        <div class="eyebrow">Weer · Open-Meteo</div>
+        <h2 class="card-title" id="weatherLocation">Hoorn</h2>
+      </div>
+      <div id="weatherBadge" class="badge">Laden</div>
+    </div>
+
+    <div class="weather-layout">
+      <div class="weather-primary">
+    <div class="weather-main">
+      <div id="weatherIcon" class="weather-icon">🌤️</div>
+      <div>
+        <div id="weatherTemperature" class="weather-temp">--</div>
+        <div id="weatherCondition" class="weather-condition">Weer laden</div>
+      </div>
+    </div>
+        <div id="weatherFacts" class="weather-facts"></div>
+        <div id="rainMessage" class="rain-message">Neerslagverwachting laden</div>
+      </div>
+      <div class="weather-forecast">
+        <div class="weather-section-title">Komende uren</div>
+        <div id="weatherHours" class="weather-hours"></div>
+        <div class="weather-section-title">5 dagen</div>
+        <div id="weatherDays" class="weather-days"></div>
+      </div>
+    </div>
+</article>
+
+<article class="card car-card">
+
+    <div class="card-header">
+
+      <div>
+        <div class="eyebrow">
+          Auto
+        </div>
+
+        <h2 id="carTitle" class="card-title">
+          ID.7
+        </h2>
+      </div>
+
+      <div
+        id="carBadge"
+        class="badge"
+      >
+        --
+      </div>
+
+    </div>
+
+    <div class="car-hero">
+
+      <div>
+        <span id="carPredicted" class="car-range">--</span>
+        <span class="car-range-unit">km</span>
+      </div>
+
+      <div class="car-soc">
+        <div id="carSoc" class="car-soc-value">--</div>
+        <div class="car-soc-bar"><div id="carSocFill" class="car-soc-fill" style="width:0%"></div></div>
+      </div>
+
+    </div>
+
+    <div id="carCaption" class="car-caption">
+      voorspeld bereik
+    </div>
+
+    <div id="carInfo" class="car-info"></div>
+
+    <div class="metrics">
+
+      <div class="metric">
+        <div class="metric-label">Vandaag</div>
+        <div id="carToday" class="metric-value">--</div>
+        <div id="carTodaySub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Gem. 7 dagen</div>
+        <div id="carWeek" class="metric-value">--</div>
+        <div id="carWeekSub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Gem. per dag (30 d)</div>
+        <div id="carMonth" class="metric-value">--</div>
+        <div id="carMonthSub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Bij laadlimiet</div>
+        <div id="carTarget" class="metric-value">--</div>
+        <div id="carTargetSub" class="car-sub">--</div>
+      </div>
+
+    </div>
+
+    <div id="carSession" class="car-session">
+      Nog geen laadbeurt vastgelegd.
+    </div>
+
+    <div class="car-chart">
+      <div class="car-chart-title">
+        <span>Verbruik vs buitentemperatuur</span>
+        <span id="carModelBadge">--</span>
+      </div>
+      <div id="carChart"></div>
+      <div id="carModelNote" class="car-chart-note"></div>
+    </div>
+
+  </article>
+</section>
+
+<div class="section-label">Bediening en overige status</div>
+
+<section id="quickActions" class="quick-actions">
+  <button id="cookingAction" class="quick-action cooking" type="button">
+    <span class="quick-icon">🍳</span><span class="quick-copy"><span class="quick-title">Koken</span><span class="quick-sub">Keuken · Koken scène</span></span><span id="cookingState" class="quick-state">Start</span>
+  </button>
+  <button id="sleepAction" class="quick-action sleep" type="button">
+    <span class="quick-icon">🌙</span><span class="quick-copy"><span class="quick-title">Welterusten</span><span class="quick-sub">Nachtmodus</span></span><span id="sleepState" class="quick-state">Start</span>
+  </button>
+  <button id="allOffAction" class="quick-action alloff" type="button">
+    <span class="quick-icon">💡</span><span class="quick-copy"><span class="quick-title">Alles uit</span><span class="quick-sub">Opdracht · centrale verlichting</span></span><span id="allOffState" class="quick-state">Start</span>
+  </button>
+  <button id="autoResumeAction" class="quick-action auto" type="button">
+    <span class="quick-icon">♻️</span><span class="quick-copy"><span class="quick-title">Automatisch</span><span class="quick-sub">Overrides stoppen</span></span><span id="autoResumeState" class="quick-state">Auto</span>
+  </button>
+  <button id="killswitchAction" class="quick-action killswitch" type="button">
+    <span class="quick-icon">⏻</span><span class="quick-copy"><span class="quick-title">Killswitch</span><span class="quick-sub">Philips Hue plug</span></span><span id="killswitchState" class="quick-state">--</span>
+  </button>
+  <button id="radioAction" class="quick-action radio" type="button">
+    <span class="quick-icon">📻</span><span class="quick-copy"><span class="quick-title">Radio</span><span class="quick-sub">Harmony Radio</span></span><span id="radioState" class="quick-state">--</span>
+  </button>
+  <button id="comfortBoostAction" class="quick-action boost" type="button">
+    <span class="quick-icon">🔥</span><span class="quick-copy"><span class="quick-title">Comfort boost</span><span class="quick-sub">+0,5 °C · 60 minuten</span></span><span id="comfortBoostState" class="quick-state">Start</span>
+  </button>
+  <button id="vacationAction" class="quick-action vacation" type="button">
+    <span class="quick-icon">🏖️</span><span class="quick-copy"><span class="quick-title">Vakantie</span><span class="quick-sub">Failsafe en vakantielicht</span></span><span id="vacationState" class="quick-state">--</span>
+  </button>
+</section>
+<div id="actionMessage" class="action-message"></div>
+
+<section
+  id="statusStrip"
+  class="status-strip"
+></section>
+
+<section
+  id="warnings"
+  class="warnings"
+  hidden
+></section>
+
+
+<section class="secondary-grid">
+<article class="card energy-card">
+
+    <div class="card-header">
+
+      <div>
+        <div class="eyebrow">
+          Energie
+        </div>
+
+        <h2 class="card-title">
+          Live verbruik
+        </h2>
+      </div>
+
+      <div class="badge">
+        P1
+      </div>
+
+    </div>
+
+    <div>
+
+      <span
+        id="energyNow"
+        class="energy-number"
+      >
+        --
+      </span>
+
+      <span class="energy-unit">
+        kW
+      </span>
+
+    </div>
+
+    <div class="energy-caption">
+      actueel vermogen
+    </div>
+
+    <div class="metrics">
+
+      <div class="metric">
+        <div class="metric-label">
+          Vandaag
+        </div>
+
+        <div
+          id="energyToday"
+          class="metric-value"
+        >
+          --
+        </div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">
+          Gas
+        </div>
+
+        <div
+          id="gasToday"
+          class="metric-value"
+        >
+          --
+        </div>
+      </div>
+
+    </div>
+
+    <div
+      id="phases"
+      class="phase-list"
+    ></div>
+
+  </article>
+
+<article class="card lighting">
+
+    <div class="card-header">
+
+      <div>
+        <div class="eyebrow">
+          Verlichting
+        </div>
+
+        <h2 class="card-title">
+          Automatische lichtsturing
+        </h2>
+      </div>
+
+      <div
+        id="lightingBadge"
+        class="badge"
+      >
+        --
+      </div>
+
+    </div>
+
+    <div class="lighting-top">
+
+      <div class="light-count">
+
+        <span id="lightsOn">
+          --
+        </span>
+
+        <span>
+          van <span id="lightsTotal">--</span> lampen aan
+        </span>
+
+      </div>
+
+      <div class="lighting-mode">
+
+        <div
+          id="lightingMode"
+          class="lighting-main"
+        >
+          --
+        </div>
+
+        <div
+          id="lightingSub"
+          class="lighting-sub"
+        >
+          --
+        </div>
+
+      </div>
+
+    </div>
+
+    <div
+      id="rooms"
+      class="rooms"
+    ></div>
+
+  </article>
+
 <article class="card presence-card">
 
     <div class="card-header">
@@ -8087,6 +8804,72 @@ body::before {
         </span>
       </div>
 
+    </div>
+
+  </article>
+
+<article class="card upstairs">
+
+    <div class="card-header">
+
+      <div>
+        <div class="eyebrow">
+          Airzone
+        </div>
+
+        <h2 class="card-title">
+          Klimaat boven
+        </h2>
+      </div>
+
+      <div
+        id="airzoneBadge"
+        class="badge"
+      >
+        --
+      </div>
+
+    </div>
+
+    <div class="airzone-summary">
+
+      <div>
+
+        <div
+          id="airzoneHeadline"
+          class="airzone-headline"
+        >
+          Airzone laden
+        </div>
+
+        <div
+          id="airzoneNext"
+          class="airzone-next"
+        >
+          --
+        </div>
+
+      </div>
+
+      <div
+        id="airzoneActive"
+        class="badge"
+      >
+        0 actief
+      </div>
+
+    </div>
+
+    <div
+      id="airzoneZones"
+      class="airzone-zones"
+    ></div>
+
+    <div
+      id="airzoneTimeline"
+      class="timeline"
+    >
+      Nog geen Airzone-actie beschikbaar.
     </div>
 
   </article>
@@ -8188,333 +8971,6 @@ body::before {
     </div>
 
   </article>
-  </div>
-
-  <div class="dashboard-column dashboard-center">
-<article class="card weather-card">
-    <div class="card-header">
-      <div>
-        <div class="eyebrow">Weer · Open-Meteo</div>
-        <h2 class="card-title" id="weatherLocation">Hoorn</h2>
-      </div>
-      <div id="weatherBadge" class="badge">Laden</div>
-    </div>
-
-    <div class="weather-layout">
-      <div class="weather-primary">
-    <div class="weather-main">
-      <div id="weatherIcon" class="weather-icon">🌤️</div>
-      <div>
-        <div id="weatherTemperature" class="weather-temp">--</div>
-        <div id="weatherCondition" class="weather-condition">Weer laden</div>
-      </div>
-    </div>
-        <div id="weatherFacts" class="weather-facts"></div>
-        <div id="rainMessage" class="rain-message">Neerslagverwachting laden</div>
-      </div>
-      <div class="weather-forecast">
-        <div class="weather-section-title">Komende uren</div>
-        <div id="weatherHours" class="weather-hours"></div>
-        <div class="weather-section-title">5 dagen</div>
-        <div id="weatherDays" class="weather-days"></div>
-      </div>
-    </div>
-</article>
-
-<article class="card lighting">
-
-    <div class="card-header">
-
-      <div>
-        <div class="eyebrow">
-          Verlichting
-        </div>
-
-        <h2 class="card-title">
-          Automatische lichtsturing
-        </h2>
-      </div>
-
-      <div
-        id="lightingBadge"
-        class="badge"
-      >
-        --
-      </div>
-
-    </div>
-
-    <div class="lighting-top">
-
-      <div class="light-count">
-
-        <span id="lightsOn">
-          --
-        </span>
-
-        <span>
-          van <span id="lightsTotal">--</span> lampen aan
-        </span>
-
-      </div>
-
-      <div class="lighting-mode">
-
-        <div
-          id="lightingMode"
-          class="lighting-main"
-        >
-          --
-        </div>
-
-        <div
-          id="lightingSub"
-          class="lighting-sub"
-        >
-          --
-        </div>
-
-      </div>
-
-    </div>
-
-    <div
-      id="rooms"
-      class="rooms"
-    ></div>
-
-  </article>
-  </div>
-
-  <div class="dashboard-column dashboard-right">
-<article class="card energy-card">
-
-    <div class="card-header">
-
-      <div>
-        <div class="eyebrow">
-          Energie
-        </div>
-
-        <h2 class="card-title">
-          Live verbruik
-        </h2>
-      </div>
-
-      <div class="badge">
-        P1
-      </div>
-
-    </div>
-
-    <div>
-
-      <span
-        id="energyNow"
-        class="energy-number"
-      >
-        --
-      </span>
-
-      <span class="energy-unit">
-        kW
-      </span>
-
-    </div>
-
-    <div class="energy-caption">
-      actueel vermogen
-    </div>
-
-    <div class="metrics">
-
-      <div class="metric">
-        <div class="metric-label">
-          Vandaag
-        </div>
-
-        <div
-          id="energyToday"
-          class="metric-value"
-        >
-          --
-        </div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-label">
-          Gas
-        </div>
-
-        <div
-          id="gasToday"
-          class="metric-value"
-        >
-          --
-        </div>
-      </div>
-
-    </div>
-
-    <div
-      id="phases"
-      class="phase-list"
-    ></div>
-
-  </article>
-
-<article class="card car-card">
-
-    <div class="card-header">
-
-      <div>
-        <div class="eyebrow">
-          Auto
-        </div>
-
-        <h2 id="carTitle" class="card-title">
-          ID.7
-        </h2>
-      </div>
-
-      <div
-        id="carBadge"
-        class="badge"
-      >
-        --
-      </div>
-
-    </div>
-
-    <div class="car-hero">
-
-      <div>
-        <span id="carPredicted" class="car-range">--</span>
-        <span class="car-range-unit">km</span>
-      </div>
-
-      <div class="car-soc">
-        <div id="carSoc" class="car-soc-value">--</div>
-        <div class="car-soc-bar"><div id="carSocFill" class="car-soc-fill" style="width:0%"></div></div>
-      </div>
-
-    </div>
-
-    <div id="carCaption" class="car-caption">
-      voorspeld bereik
-    </div>
-
-    <div id="carInfo" class="car-info"></div>
-
-    <div class="metrics">
-
-      <div class="metric">
-        <div class="metric-label">Vandaag</div>
-        <div id="carToday" class="metric-value">--</div>
-        <div id="carTodaySub" class="car-sub">--</div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-label">Gem. 7 dagen</div>
-        <div id="carWeek" class="metric-value">--</div>
-        <div id="carWeekSub" class="car-sub">--</div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-label">Gem. per dag (30 d)</div>
-        <div id="carMonth" class="metric-value">--</div>
-        <div id="carMonthSub" class="car-sub">--</div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-label">Bij laadlimiet</div>
-        <div id="carTarget" class="metric-value">--</div>
-        <div id="carTargetSub" class="car-sub">--</div>
-      </div>
-
-    </div>
-
-    <div id="carSession" class="car-session">
-      Nog geen laadbeurt vastgelegd.
-    </div>
-
-    <div class="car-chart">
-      <div class="car-chart-title">
-        <span>Verbruik vs buitentemperatuur</span>
-        <span id="carModelBadge">--</span>
-      </div>
-      <div id="carChart"></div>
-      <div id="carModelNote" class="car-chart-note"></div>
-    </div>
-
-  </article>
-
-<article class="card upstairs">
-
-    <div class="card-header">
-
-      <div>
-        <div class="eyebrow">
-          Airzone
-        </div>
-
-        <h2 class="card-title">
-          Klimaat boven
-        </h2>
-      </div>
-
-      <div
-        id="airzoneBadge"
-        class="badge"
-      >
-        --
-      </div>
-
-    </div>
-
-    <div class="airzone-summary">
-
-      <div>
-
-        <div
-          id="airzoneHeadline"
-          class="airzone-headline"
-        >
-          Airzone laden
-        </div>
-
-        <div
-          id="airzoneNext"
-          class="airzone-next"
-        >
-          --
-        </div>
-
-      </div>
-
-      <div
-        id="airzoneActive"
-        class="badge"
-      >
-        0 actief
-      </div>
-
-    </div>
-
-    <div
-      id="airzoneZones"
-      class="airzone-zones"
-    ></div>
-
-    <div
-      id="airzoneTimeline"
-      class="timeline"
-    >
-      Nog geen Airzone-actie beschikbaar.
-    </div>
-
-  </article>
-  </div>
 </section>
 
 <footer>
@@ -8524,7 +8980,7 @@ body::before {
   </div>
 
   <div>
-    Homey Control Center V2.18 · refresh 30 sec
+    Homey Control Center V2.19 · refresh 30 sec
   </div>
 
 </footer>
@@ -9774,6 +10230,74 @@ function renderCar(data) {
   renderCarChart(model);
 }
 
+function renderClimateTrend(data) {
+  var climate = data.climate || {};
+  var history = (climate.history || []).filter(function(p) {
+    return p && p.time && p.temperature !== null && p.temperature !== undefined;
+  }).sort(function(a, b) { return a.time - b.time; });
+
+  var node = el("climateTrendChart");
+  if (!node) return;
+
+  if (history.length < 2) {
+    node.innerHTML = '<div class="trend-empty">Nog te weinig metingen voor een grafiek.</div>';
+    el("trendChartRange").textContent = "--";
+    return;
+  }
+
+  var hours = (history[history.length - 1].time - history[0].time) / 3600000;
+  el("trendChartRange").textContent = hours >= 1.5 ? "laatste " + Math.round(hours) + " uur" : "laatste " + Math.round(hours * 60) + " min";
+
+  var W = 300, H = 110, L = 26, R = 8, T = 8, B = 18;
+  var temps = history.map(function(p) { return Number(p.temperature); });
+  var comfort = Number(climate.comfortTarget);
+  var extra = Number.isFinite(comfort) ? [comfort] : [];
+  var yMin = Math.floor((Math.min.apply(null, temps.concat(extra)) - 0.3) * 2) / 2;
+  var yMax = Math.ceil((Math.max.apply(null, temps.concat(extra)) + 0.3) * 2) / 2;
+  var t0 = history[0].time, t1 = history[history.length - 1].time;
+
+  function x(t) { return L + (t - t0) / Math.max(1, t1 - t0) * (W - L - R); }
+  function y(v) { return T + (1 - (v - yMin) / Math.max(0.1, yMax - yMin)) * (H - T - B); }
+
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Temperatuurverloop woonkamer">';
+  [yMin, (yMin + yMax) / 2, yMax].forEach(function(v) {
+    svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,.06)"/>' +
+      '<text x="' + (L - 4) + '" y="' + (y(v) + 3) + '" fill="#687587" font-size="9" text-anchor="end">' + formatNumber(v, 1) + '</text>';
+  });
+
+  if (Number.isFinite(comfort)) {
+    svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(comfort) + '" y2="' + y(comfort) +
+      '" stroke="#fb923c" stroke-width="1.2" stroke-dasharray="4 4" opacity=".8"/>' +
+      '<text x="' + (W - R) + '" y="' + (y(comfort) - 4) + '" fill="#fdba74" font-size="9" text-anchor="end">comfort</text>';
+  }
+
+  var area = "M" + x(t0) + "," + (H - B);
+  var line = "";
+  history.forEach(function(p, index) {
+    var px = x(p.time).toFixed(1), py = y(Number(p.temperature)).toFixed(1);
+    line += (index ? "L" : "M") + px + "," + py;
+    area += "L" + px + "," + py;
+  });
+  area += "L" + x(t1) + "," + (H - B) + "Z";
+
+  svg += '<defs><linearGradient id="trendFill" x1="0" y1="0" x2="0" y2="1">' +
+    '<stop offset="0" stop-color="#60a5fa" stop-opacity=".35"/><stop offset="1" stop-color="#60a5fa" stop-opacity="0"/></linearGradient></defs>' +
+    '<path d="' + area + '" fill="url(#trendFill)"/>' +
+    '<path d="' + line + '" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+
+  var last = history[history.length - 1];
+  svg += '<circle cx="' + x(last.time) + '" cy="' + y(Number(last.temperature)) + '" r="3.5" fill="#bfdbfe"/>';
+
+  [t0, (t0 + t1) / 2, t1].forEach(function(t, index) {
+    var anchor = index === 0 ? "start" : index === 2 ? "end" : "middle";
+    svg += '<text x="' + x(t) + '" y="' + (H - 5) + '" fill="#687587" font-size="9" text-anchor="' + anchor + '">' +
+      new Date(t).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" }) + '</text>';
+  });
+
+  svg += '</svg>';
+  node.innerHTML = svg;
+}
+
 function renderDashboard(data) {
 
   latestData =
@@ -9792,6 +10316,8 @@ function renderDashboard(data) {
   renderWarnings(data);
 
   renderClimate(data);
+
+  renderClimateTrend(data);
 
   renderWeather(data);
 
@@ -10447,6 +10973,16 @@ export default {
 
       return await handleCar(
         env
+      );
+    }
+
+    if (
+      url.pathname === "/api/car/backfill"
+    ) {
+
+      return await handleCarBackfill(
+        env,
+        url
       );
     }
 

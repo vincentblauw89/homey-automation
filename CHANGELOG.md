@@ -2,6 +2,29 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.19.0 - 2026-12-13
+
+### Changed
+
+- Nieuwe indeling: bovenaan Klimaat woonkamer (met temperatuurverloop), Weer en Auto.
+  Bediening, statusregel, Energie, Verlichting, Aanwezigheid, Airzone en
+  Automatisering staan daaronder. Op mobiel: Weer, Auto, Klimaat; het menu met
+  snelknoppen opent als overlay bovenin.
+- Grafiek met het temperatuurverloop van de woonkamer en de comfortlijn.
+
+### Added
+
+- Auto: geschiedenis uit Homey Insights (accuniveau, kilometerstand, bereik,
+  buitentemperatuur, Peblar-meter) wordt bij de eerste cron-run ingelezen, zodat het
+  verbruik niet pas vanaf de eerste meting begint. Handmatig: `/api/car/backfill`
+  (optioneel `?resolution=last14Days`).
+
+### Fixed
+
+- Thuislaadbeurt werd bij weinig meetpunten in tweeën geknipt (stilstand nu 60 min).
+- Accuniveau dat na thuisladen later bijwerkt, werd als laden onderweg gezien
+  (nu 3 uur speling na thuisladen).
+
 ## Home Control Center - 2.18.0 - 2026-12-13
 
 ### Added
