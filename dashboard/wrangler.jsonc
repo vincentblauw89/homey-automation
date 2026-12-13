@@ -1,5 +1,5 @@
 // Cloudflare Worker: Home Control Center (homey-api)
-// https://homey-api.vincentblauw89.workers.dev/dashboard
+// https://home.vincentblauw.nl/dashboard
 //
 // Geheimen staan NIET in dit bestand. Zet ze eenmalig met:
 //   npx wrangler secret put HOMEY_CLIENT_ID
@@ -13,6 +13,11 @@
   "compatibility_date": "2026-12-01",
 
   "workers_dev": true,
+
+  // Eigen adres (vincentblauw.nl staat al op Cloudflare).
+  "routes": [
+    { "pattern": "home.vincentblauw.nl", "custom_domain": true }
+  ],
 
   // Auto-verbruik: elke 15 minuten de stand van ID.7 en Peblar vastleggen.
   "triggers": {

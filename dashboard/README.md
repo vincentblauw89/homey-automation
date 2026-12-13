@@ -1,7 +1,7 @@
 # Home Control Center (Cloudflare Worker)
 
 Dashboard en API voor Homey Pro, live op
-https://homey-api.vincentblauw89.workers.dev/dashboard
+https://home.vincentblauw.nl/dashboard (custom domain; het oude workers.dev-adres werkt ook nog)
 
 - `worker.js`: de volledige Worker (API, OAuth met Homey, Open-Meteo, en de dashboard-HTML).
 - `wrangler.jsonc`: Cloudflare-configuratie (naam, KV-koppeling).
