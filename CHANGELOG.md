@@ -2,6 +2,16 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.18.0 - 2026-12-13
+
+### Added
+
+- Foto van het huis als achtergrond (donker overlay, kaarten iets transparanter
+  met blur zodat alles leesbaar blijft) en de ID.7 als banner in de Auto-kaart.
+- Afbeeldingen staan in `dashboard/assets/` (kenteken onleesbaar gemaakt) en worden
+  met `node tools/embed-assets.js` als base64 in `worker.js` gezet; de Worker serveert
+  ze op `/assets/v1/...` met een jaar browsercache.
+
 ## Home Control Center - 2.17.0 - 2026-12-13
 
 ### Changed
