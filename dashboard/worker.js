@@ -1,6 +1,7 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.13
+// Cloudflare Worker with Airzone integration - Dashboard V2.15
+// Cron Trigger: */15 * * * * (auto-verbruik)
 //
 // Required Cloudflare bindings:
 // - HOMEY_CLIENT_ID
@@ -16,6 +17,8 @@
 // - /api/logic
 // - /api/homeys
 // - /api/session
+// - /api/car
+// - /api/car/debug
 // - /auth/login
 // - /auth/callback
 // - /auth/status
@@ -2439,7 +2442,8 @@ async function getActionRequestValue(request) {
 }
 
 async function clearDashboardCache(env) {
-  await env.HOMEY_KV.delete(DASHBOARD_CACHE_KEY);
+  // Alleen de snelle cache: kost geen KV-schrijfactie.
+  await deleteEdgeDashboardCache();
 }
 
 async function handleLogicToggleAction(env, request, variableName, actionName) {
@@ -3217,6 +3221,1033 @@ async function fetchOpenMeteoWeather(env, force = false) {
 
 
 // ============================================================
+// 13B. AUTO: VERBRUIK, LAADSESSIES EN VOORSPELD BEREIK
+// - Cron (elke 15 min) legt ID.7 + Peblar vast in KV (één sleutel).
+// - Verbruik rijden: daling accu% x bruikbare capaciteit / gereden km.
+// - Laadbeurt thuis: stijging kWh-meter Peblar; einde na 30 min stilstand.
+// - Model: gewogen lineaire regressie kWh/100 km tegen buitentemperatuur.
+// ============================================================
+
+const CAR = {
+  trackerKey:
+    "car_tracker_v1",
+
+  deviceNames:
+    ["id.7", "id7"],
+
+  chargerNames:
+    ["peblar"],
+
+  // VW ID.7 Pro (77 kWh netto). Pas aan bij een andere accu.
+  usableCapacityKwh:
+    77,
+
+  // Een dag telt mee voor het model vanaf zoveel km met accudata.
+  minModelKm:
+    10,
+
+  minModelPoints:
+    5,
+
+  modelDays:
+    120,
+
+  keepDays:
+    400,
+
+  keepSessions:
+    60,
+
+  // Laadsessie is klaar als de Peblar-meter zo lang niet meer oploopt.
+  sessionIdleMs:
+    30 * 60 * 1000,
+
+  // Laden onderweg: accu% stijgt minstens zoveel zonder dat de Peblar oploopt.
+  awayMinSocStep:
+    2,
+
+  // Laadbeurt onderweg is klaar als accu% zo lang niet meer stijgt
+  // (ruimer dan thuis, omdat de auto-app later bijwerkt).
+  awayIdleMs:
+    60 * 60 * 1000,
+
+  // Na het laden werkt de auto bereik/accu% soms later bij.
+  settleMs:
+    3 * 60 * 60 * 1000,
+
+  meterStepKwh:
+    0.05,
+
+  // Grotere sprongen zijn meetfouten (bijv. auto-app opnieuw gekoppeld).
+  maxStepKm:
+    1500
+};
+
+const CAR_CAPS = {
+  range: {
+    ids: ["measure_range", "range", "measure_distance.range", "measure_ev_range"],
+    titles: ["bereik", "actieradius", "range", "remaining range"]
+  },
+
+  odometer: {
+    ids: ["meter_odometer", "odometer", "measure_odometer", "meter_distance", "mileage"],
+    titles: ["kilometerstand", "odometer", "mileage"]
+  },
+
+  soc: {
+    ids: ["measure_battery", "measure_battery.soc", "measure_soc", "ev_battery_charge_level", "measure_ev_battery"],
+    titles: ["accuniveau", "batterijniveau", "laadniveau", "accu", "batterij", "state of charge", "battery level", "battery"]
+  },
+
+  target: {
+    ids: ["target_soc", "charge_target", "measure_target_soc"],
+    titles: ["doellaadniveau", "laadlimiet", "target soc", "charge limit"]
+  },
+
+  outside: {
+    ids: ["measure_temperature.outside", "measure_temperature.outdoor", "measure_temperature_outside"],
+    titles: ["buitentemperatuur", "outside temperature", "outdoor temperature"]
+  },
+
+  plugged: {
+    ids: ["plugged_in", "ev_plugged", "alarm_plugged"],
+    titles: ["stekker aangesloten", "plugged in"]
+  },
+
+  charging: {
+    ids: ["ev_charging_state", "charging_state"],
+    titles: ["oplaadstatus", "laadstatus", "charging state"]
+  },
+
+  dataTime: {
+    ids: ["data_timestamp", "car_captured_timestamp"],
+    titles: ["gegevens van", "data from"]
+  },
+
+  chargedEnergy: {
+    ids: ["meter_power.charged", "charged_energy"],
+    titles: ["geladen energie", "charged energy"]
+  }
+};
+
+const CHARGER_CAPS = {
+  meter: {
+    ids: ["meter_power", "meter_power.total"],
+    titles: ["energie", "energy", "totale energie"]
+  },
+
+  lastSession: {
+    ids: ["meter_power.session", "meter_power.last_session", "last_session_energy"],
+    titles: ["laatste laadsessie", "last session", "last charging session"]
+  },
+
+  power: {
+    ids: ["measure_power"],
+    titles: ["vermogen", "power", "laadvermogen"]
+  },
+
+  state: {
+    ids: ["ev_charging_state", "charging_state", "charger_status"],
+    titles: ["oplaadstatus", "laadstatus", "charging state"]
+  }
+};
+
+
+function readCap(device, spec) {
+
+  const caps =
+    device?.capabilitiesObj;
+
+  if (!caps) {
+    return { id: null, value: null };
+  }
+
+  for (const id of spec.ids) {
+    if (caps[id]) {
+      return { id, value: caps[id].value ?? null };
+    }
+  }
+
+  const wanted =
+    spec.titles.map(normalizeName);
+
+  for (const [id, cap] of Object.entries(caps)) {
+    if (wanted.includes(normalizeName(cap?.title))) {
+      return { id, value: cap.value ?? null };
+    }
+  }
+
+  return { id: null, value: null };
+}
+
+
+function readNumber(device, spec) {
+
+  const value =
+    readCap(device, spec).value;
+
+  return isFiniteNumber(value)
+    ? Number(value)
+    : null;
+}
+
+
+function findDeviceByNamePart(devices, parts) {
+
+  const wanted =
+    parts.map(normalizeName);
+
+  return (
+    devices.find(device => {
+      const name = normalizeName(device.name);
+      return wanted.some(part => name.includes(part));
+    }) ||
+    null
+  );
+}
+
+
+function amsterdamDateKey(timestamp) {
+
+  return new Intl.DateTimeFormat(
+    "en-CA",
+    {
+      timeZone: "Europe/Amsterdam",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }
+  ).format(new Date(timestamp));
+}
+
+
+function isChargingState(value) {
+
+  const text =
+    normalizeName(value);
+
+  return (
+    text.includes("charging") &&
+    !text.includes("discharging") &&
+    !text.includes("not")
+  ) || text === "laden" || text.includes("bezig met laden");
+}
+
+
+function readCarSample(devices, houseOutside) {
+
+  const car =
+    findDeviceByNamePart(devices, CAR.deviceNames);
+
+  const charger =
+    findDeviceByNamePart(devices, CAR.chargerNames);
+
+  const carOutside =
+    readNumber(car, CAR_CAPS.outside);
+
+  const chargingRaw =
+    readCap(car, CAR_CAPS.charging).value;
+
+  const chargerStateRaw =
+    readCap(charger, CHARGER_CAPS.state).value;
+
+  const pluggedRaw =
+    readCap(car, CAR_CAPS.plugged).value;
+
+  return {
+    t: Date.now(),
+    carFound: Boolean(car),
+    chargerFound: Boolean(charger),
+    carName: car?.name || null,
+    chargerName: charger?.name || null,
+    odo: readNumber(car, CAR_CAPS.odometer),
+    soc: readNumber(car, CAR_CAPS.soc),
+    range: readNumber(car, CAR_CAPS.range),
+    target: readNumber(car, CAR_CAPS.target),
+    temp: carOutside ?? (isFiniteNumber(houseOutside) ? Number(houseOutside) : null),
+    tempSource: carOutside !== null ? "auto" : "huis",
+    plugged: pluggedRaw === true || normalizeName(pluggedRaw) === "ja",
+    carCharging: isChargingState(chargingRaw),
+    chargingText: chargingRaw ?? null,
+    dataTime: readCap(car, CAR_CAPS.dataTime).value ?? null,
+    carChargedKwh: readNumber(car, CAR_CAPS.chargedEnergy),
+    meter: readNumber(charger, CHARGER_CAPS.meter),
+    lastSessionKwh: readNumber(charger, CHARGER_CAPS.lastSession),
+    chargerPower: readNumber(charger, CHARGER_CAPS.power),
+    chargerState: chargerStateRaw ?? null,
+    chargerCharging: isChargingState(chargerStateRaw)
+  };
+}
+
+
+function emptyCarTracker() {
+
+  return {
+    version: 1,
+    since: null,
+    samples: 0,
+    last: null,
+    days: {},
+    sessions: [],
+    active: null,
+    away: null,
+    sinceSession: { km: 0, tempSum: 0, tempW: 0, awayCharged: false }
+  };
+}
+
+
+async function loadCarTracker(env) {
+
+  const raw =
+    await env.HOMEY_KV.get(CAR.trackerKey);
+
+  const parsed =
+    safeJsonParse(raw);
+
+  return parsed?.version === 1
+    ? parsed
+    : emptyCarTracker();
+}
+
+
+async function saveCarTracker(env, tracker) {
+
+  await env.HOMEY_KV.put(
+    CAR.trackerKey,
+    JSON.stringify(tracker)
+  );
+}
+
+
+function carDay(tracker, key) {
+
+  if (!tracker.days[key]) {
+    tracker.days[key] = {
+      km: 0,
+      socKm: 0,
+      driveKwh: 0,
+      homeKwh: 0,
+      awayKwh: 0,
+      tempSum: 0,
+      tempW: 0,
+      houseTempSum: 0,
+      houseTempN: 0
+    };
+  }
+
+  return tracker.days[key];
+}
+
+
+function finite(value) {
+  return value !== null && value !== undefined && Number.isFinite(Number(value));
+}
+
+
+// Pure functie: verwerkt één meting. Exporteerbaar voor tests.
+function applyCarSample(tracker, cur) {
+
+  const prev =
+    tracker.last;
+
+  const day =
+    carDay(tracker, amsterdamDateKey(cur.t));
+
+  tracker.samples += 1;
+  tracker.since = tracker.since || cur.t;
+
+  if (finite(cur.temp)) {
+    day.houseTempSum += Number(cur.temp);
+    day.houseTempN += 1;
+  }
+
+  if (prev) {
+
+    let dOdo =
+      finite(cur.odo) && finite(prev.odo)
+        ? cur.odo - prev.odo
+        : 0;
+
+    if (dOdo < 0 || dOdo > CAR.maxStepKm) {
+      dOdo = 0;
+    }
+
+    let homeKwh =
+      finite(cur.meter) && finite(prev.meter)
+        ? cur.meter - prev.meter
+        : 0;
+
+    if (homeKwh < 0 || homeKwh > 100) {
+      homeKwh = 0;
+    }
+
+    const dSoc =
+      finite(cur.soc) && finite(prev.soc)
+        ? cur.soc - prev.soc
+        : null;
+
+    day.km += dOdo;
+    day.homeKwh += homeKwh;
+
+    tracker.sinceSession.km += dOdo;
+
+    if (dOdo > 0.5 && finite(cur.temp)) {
+      day.tempSum += Number(cur.temp) * dOdo;
+      day.tempW += dOdo;
+      tracker.sinceSession.tempSum += Number(cur.temp) * dOdo;
+      tracker.sinceSession.tempW += dOdo;
+    }
+
+    const chargingNow =
+      homeKwh >= CAR.meterStepKwh ||
+      cur.carCharging ||
+      prev.carCharging;
+
+    // De auto werkt kilometerstand en accu% niet altijd tegelijk bij.
+    // Daarom per dag optellen: alle km en alle accudaling buiten het laden
+    // (stilstandverbruik zoals voorverwarmen telt dus mee).
+    if (dSoc !== null && !chargingNow) {
+
+      day.socKm += dOdo;
+
+      if (dSoc < 0) {
+        day.driveKwh += -dSoc / 100 * CAR.usableCapacityKwh;
+      }
+      // dSoc > 0 zonder thuisladen: snellader of late update, niet meetellen.
+    }
+
+    // ---- Laadsessies (Peblar-meter) ----
+
+    if (homeKwh >= CAR.meterStepKwh) {
+
+      if (!tracker.active) {
+        tracker.active = {
+          start: prev.t,
+          meterStart: prev.meter,
+          socStart: prev.soc ?? null,
+          lastIncrease: cur.t
+        };
+      }
+
+      tracker.active.lastIncrease = cur.t;
+    }
+
+    if (
+      tracker.active &&
+      cur.t - tracker.active.lastIncrease >= CAR.sessionIdleMs
+    ) {
+      closeCarSession(tracker, cur);
+    }
+
+    // ---- Laden onderweg: accu% stijgt, Peblar staat stil ----
+
+    const awayRise =
+      dSoc !== null &&
+      dSoc >= CAR.awayMinSocStep &&
+      homeKwh < CAR.meterStepKwh &&
+      !cur.chargerCharging &&
+      !tracker.active;
+
+    if (awayRise) {
+
+      if (!tracker.away) {
+        tracker.away = {
+          start: prev.t,
+          socStart: prev.soc,
+          lastIncrease: cur.t
+        };
+      }
+
+      tracker.away.lastIncrease = cur.t;
+      tracker.away.socAfter = cur.soc;
+      tracker.away.rangeAfter = cur.range;
+      tracker.away.odo = cur.odo;
+      tracker.away.temp = cur.temp;
+      tracker.away.carChargedKwh = cur.carChargedKwh ?? null;
+
+      day.awayKwh += dSoc / 100 * CAR.usableCapacityKwh;
+      tracker.sinceSession.awayCharged = true;
+    }
+
+    if (
+      tracker.away &&
+      !awayRise &&
+      cur.t - tracker.away.lastIncrease >= CAR.awayIdleMs
+    ) {
+      closeAwaySession(tracker);
+    }
+  }
+
+  // Bereik/accu% na laden later bijwerken zodra de auto rapporteert.
+  const lastSession =
+    tracker.sessions[tracker.sessions.length - 1];
+
+  if (
+    lastSession &&
+    cur.t <= lastSession.end + CAR.settleMs
+  ) {
+    if (finite(cur.range) && (!finite(lastSession.rangeAfter) || cur.range > lastSession.rangeAfter)) {
+      lastSession.rangeAfter = cur.range;
+    }
+
+    if (finite(cur.soc) && (!finite(lastSession.socAfter) || cur.soc > lastSession.socAfter)) {
+      lastSession.socAfter = cur.soc;
+    }
+  }
+
+  tracker.last = {
+    t: cur.t,
+    odo: cur.odo,
+    soc: cur.soc,
+    range: cur.range,
+    meter: cur.meter,
+    temp: cur.temp,
+    carCharging: cur.carCharging
+  };
+
+  pruneCarTracker(tracker);
+
+  return tracker;
+}
+
+
+function closeCarSession(tracker, cur) {
+
+  const active =
+    tracker.active;
+
+  const kwh =
+    finite(cur.meter) && finite(active.meterStart)
+      ? Math.max(0, cur.meter - active.meterStart)
+      : null;
+
+  const since =
+    tracker.sinceSession;
+
+  const km =
+    since.km;
+
+  tracker.sessions.push({
+    where: "thuis",
+    start: active.start,
+    end: active.lastIncrease,
+    kwh: kwh !== null ? Math.round(kwh * 100) / 100 : null,
+    socStart: active.socStart,
+    socAfter: finite(cur.soc) ? cur.soc : null,
+    rangeAfter: finite(cur.range) ? cur.range : null,
+    odo: finite(cur.odo) ? cur.odo : null,
+    kmSincePrev: Math.round(km * 10) / 10,
+    tempSincePrev: since.tempW > 0 ? Math.round(since.tempSum / since.tempW * 10) / 10 : null,
+    // Stopcontact-verbruik incl. laadverlies; alleen als er sinds de vorige
+    // thuislaadbeurt niet onderweg is geladen.
+    kwhPer100SincePrev: kwh !== null && km >= 20 && !since.awayCharged
+      ? Math.round(kwh / km * 1000) / 10
+      : null
+  });
+
+  tracker.active = null;
+  tracker.sinceSession = { km: 0, tempSum: 0, tempW: 0, awayCharged: false };
+}
+
+
+function closeAwaySession(tracker) {
+
+  const away =
+    tracker.away;
+
+  const socGain =
+    finite(away.socAfter) && finite(away.socStart)
+      ? away.socAfter - away.socStart
+      : null;
+
+  tracker.sessions.push({
+    where: "onderweg",
+    start: away.start,
+    end: away.lastIncrease,
+    // Energie in de accu (zonder laadverlies), of wat de auto zelf meldt.
+    kwh: finite(away.carChargedKwh) && away.carChargedKwh > 0
+      ? round(away.carChargedKwh, 1)
+      : socGain !== null ? round(socGain / 100 * CAR.usableCapacityKwh, 1) : null,
+    socStart: away.socStart ?? null,
+    socAfter: away.socAfter ?? null,
+    rangeAfter: away.rangeAfter ?? null,
+    odo: away.odo ?? null,
+    kmSincePrev: null,
+    tempSincePrev: null,
+    kwhPer100SincePrev: null
+  });
+
+  tracker.away = null;
+}
+
+
+function pruneCarTracker(tracker) {
+
+  const keys =
+    Object.keys(tracker.days).sort();
+
+  for (const key of keys.slice(0, Math.max(0, keys.length - CAR.keepDays))) {
+    delete tracker.days[key];
+  }
+
+  if (tracker.sessions.length > CAR.keepSessions) {
+    tracker.sessions = tracker.sessions.slice(-CAR.keepSessions);
+  }
+}
+
+
+function round(value, decimals) {
+
+  if (!finite(value)) {
+    return null;
+  }
+
+  const factor =
+    Math.pow(10, decimals);
+
+  return Math.round(Number(value) * factor) / factor;
+}
+
+
+function dayTemperature(day) {
+
+  if (day.tempW > 0) {
+    return day.tempSum / day.tempW;
+  }
+
+  return day.houseTempN > 0
+    ? day.houseTempSum / day.houseTempN
+    : null;
+}
+
+
+function fitConsumptionModel(points) {
+
+  // Gewogen (km) lineaire regressie: kWh/100 = a + b * temperatuur.
+  const usable =
+    points.filter(p => finite(p.temp) && finite(p.kwhPer100) && p.km > 0);
+
+  if (usable.length < CAR.minModelPoints) {
+    return { ready: false, n: usable.length, needed: CAR.minModelPoints };
+  }
+
+  let sw = 0, sx = 0, sy = 0;
+
+  for (const p of usable) {
+    sw += p.km;
+    sx += p.km * p.temp;
+    sy += p.km * p.kwhPer100;
+  }
+
+  const mx = sx / sw;
+  const my = sy / sw;
+
+  let sxx = 0, sxy = 0, syy = 0;
+
+  for (const p of usable) {
+    sxx += p.km * (p.temp - mx) * (p.temp - mx);
+    sxy += p.km * (p.temp - mx) * (p.kwhPer100 - my);
+    syy += p.km * (p.kwhPer100 - my) * (p.kwhPer100 - my);
+  }
+
+  // Te weinig spreiding in temperatuur: alleen een gemiddelde.
+  const slope =
+    sxx > 1e-6 && (sxx / sw) >= 1
+      ? sxy / sxx
+      : 0;
+
+  const intercept =
+    my - slope * mx;
+
+  const r2 =
+    syy > 0 && slope !== 0
+      ? (sxy * sxy) / (sxx * syy)
+      : 0;
+
+  const temps =
+    usable.map(p => p.temp);
+
+  return {
+    ready: true,
+    n: usable.length,
+    slope: round(slope, 3),
+    intercept: round(intercept, 2),
+    r2: round(r2, 2),
+    meanConsumption: round(my, 1),
+    tempMin: round(Math.min(...temps), 1),
+    tempMax: round(Math.max(...temps), 1)
+  };
+}
+
+
+function predictConsumption(model, temperature) {
+
+  if (!model.ready || !finite(temperature)) {
+    return null;
+  }
+
+  // Niet ver buiten het gemeten bereik extrapoleren.
+  const t =
+    Math.min(model.tempMax + 5, Math.max(model.tempMin - 5, Number(temperature)));
+
+  const value =
+    model.intercept + model.slope * t;
+
+  return Math.min(40, Math.max(10, value));
+}
+
+
+function sumDays(entries) {
+
+  return entries.reduce(
+    (acc, [, day]) => {
+      acc.km += day.km;
+      acc.socKm += day.socKm;
+      acc.driveKwh += day.driveKwh;
+      acc.homeKwh += day.homeKwh;
+      acc.awayKwh += day.awayKwh || 0;
+      return acc;
+    },
+    { km: 0, socKm: 0, driveKwh: 0, homeKwh: 0, awayKwh: 0 }
+  );
+}
+
+
+function periodSummary(tracker, days, nowKey) {
+
+  const all =
+    Object.entries(tracker.days).sort((a, b) => a[0].localeCompare(b[0]));
+
+  const cutoff =
+    amsterdamDateKey(Date.now() - (days - 1) * 86400000);
+
+  const inPeriod =
+    all.filter(([key]) => key >= cutoff && key <= nowKey);
+
+  const firstKey =
+    all.length ? all[0][0] : nowKey;
+
+  // Delen door het aantal dagen dat er werkelijk gemeten wordt.
+  const startKey =
+    firstKey > cutoff ? firstKey : cutoff;
+
+  const dayCount =
+    Math.max(1, Math.round((Date.parse(nowKey) - Date.parse(startKey)) / 86400000) + 1);
+
+  const sum =
+    sumDays(inPeriod);
+
+  return {
+    days: dayCount,
+    km: round(sum.km, 0),
+    kmPerDay: round(sum.km / dayCount, 1),
+    kwhPerDay: round(sum.driveKwh / dayCount, 1),
+    homeKwh: round(sum.homeKwh, 1),
+    awayKwh: round(sum.awayKwh, 1),
+    kwhPer100: sum.socKm >= 5 ? round(sum.driveKwh / sum.socKm * 100, 1) : null
+  };
+}
+
+
+function buildCarDashboard(tracker, sample, forecastTemperature) {
+
+  if (!sample.carFound) {
+    return {
+      available: false,
+      message: "Geen apparaat met 'ID.7' in de naam gevonden."
+    };
+  }
+
+  const nowKey =
+    amsterdamDateKey(Date.now());
+
+  const today =
+    tracker.days[nowKey] || null;
+
+  const modelCutoff =
+    amsterdamDateKey(Date.now() - CAR.modelDays * 86400000);
+
+  let points =
+    Object.entries(tracker.days)
+      .filter(([key, day]) => key >= modelCutoff && day.socKm >= CAR.minModelKm)
+      .map(([key, day]) => ({
+        date: key,
+        temp: round(dayTemperature(day), 1),
+        kwhPer100: round(day.driveKwh / day.socKm * 100, 1),
+        km: round(day.socKm, 0)
+      }));
+
+  let modelSource =
+    "accu";
+
+  // Geen accu% beschikbaar: model op laadbeurten (incl. laadverlies).
+  if (!points.length) {
+    points =
+      tracker.sessions
+        .filter(s => finite(s.kwhPer100SincePrev) && finite(s.tempSincePrev))
+        .map(s => ({
+          date: amsterdamDateKey(s.end),
+          temp: s.tempSincePrev,
+          kwhPer100: s.kwhPer100SincePrev,
+          km: s.kmSincePrev
+        }));
+
+    modelSource =
+      "laadpaal";
+  }
+
+  const model =
+    fitConsumptionModel(points);
+
+  const predictionTemp =
+    finite(forecastTemperature)
+      ? Number(forecastTemperature)
+      : sample.temp;
+
+  const predicted =
+    predictConsumption(model, predictionTemp);
+
+  const target =
+    finite(sample.target) ? sample.target : 80;
+
+  const lastSession =
+    tracker.sessions[tracker.sessions.length - 1] || null;
+
+  return {
+    available: true,
+    name: sample.carName,
+    chargerName: sample.chargerName,
+    capacityKwh: CAR.usableCapacityKwh,
+
+    live: {
+      soc: sample.soc,
+      range: sample.range,
+      odometer: sample.odo,
+      outside: sample.temp,
+      outsideSource: sample.tempSource,
+      target,
+      plugged: sample.plugged,
+      charging: sample.carCharging || sample.chargerCharging,
+      chargingText: sample.chargingText,
+      chargerState: sample.chargerState,
+      chargerPowerKw: finite(sample.chargerPower) ? round(sample.chargerPower / 1000, 1) : null,
+      dataTime: sample.dataTime
+    },
+
+    today: today
+      ? {
+          km: round(today.km, 0),
+          kwhPer100: today.socKm >= 5 ? round(today.driveKwh / today.socKm * 100, 1) : null,
+          kwh: round(today.driveKwh, 1)
+        }
+      : { km: 0, kwhPer100: null, kwh: 0 },
+
+    week: periodSummary(tracker, 7, nowKey),
+    month: periodSummary(tracker, 30, nowKey),
+
+    lastSession: lastSession
+      ? {
+          where: lastSession.where || "thuis",
+          end: lastSession.end,
+          socStart: lastSession.socStart ?? null,
+          kwh: lastSession.kwh,
+          socAfter: lastSession.socAfter,
+          rangeAfter: lastSession.rangeAfter,
+          kmSincePrev: lastSession.kmSincePrev,
+          kwhPer100SincePrev: lastSession.kwhPer100SincePrev
+        }
+      : {
+          end: null,
+          kwh: sample.lastSessionKwh,
+          socAfter: null,
+          rangeAfter: null
+        },
+
+    sessions:
+      tracker.sessions.slice(-5).reverse(),
+
+    charging:
+      tracker.active
+        ? {
+            where: "thuis",
+            since: tracker.active.start,
+            kwh: finite(sample.meter) && finite(tracker.active.meterStart)
+              ? round(sample.meter - tracker.active.meterStart, 1)
+              : null
+          }
+        : tracker.away
+          ? {
+              where: "onderweg",
+              since: tracker.away.start,
+              kwh: finite(tracker.away.socAfter) && finite(tracker.away.socStart)
+                ? round((tracker.away.socAfter - tracker.away.socStart) / 100 * CAR.usableCapacityKwh, 1)
+                : null
+            }
+          : null,
+
+    model: {
+      ...model,
+      source: modelSource,
+      points: points.slice(-90)
+    },
+
+    prediction: {
+      temperature: round(predictionTemp, 1),
+      temperatureSource: finite(forecastTemperature) ? "verwachting vandaag" : "nu",
+      kwhPer100: round(predicted, 1),
+      rangeNow: predicted && finite(sample.soc)
+        ? Math.round(sample.soc / 100 * CAR.usableCapacityKwh / predicted * 100)
+        : null,
+      rangeAtTarget: predicted
+        ? Math.round(target / 100 * CAR.usableCapacityKwh / predicted * 100)
+        : null
+    },
+
+    tracking: {
+      since: tracker.since,
+      samples: tracker.samples,
+      lastSample: tracker.last?.t || null,
+      socAvailable: finite(sample.soc)
+    }
+  };
+}
+
+
+function houseOutsideFromDevices(devices) {
+
+  const mhi =
+    findDeviceByName(devices, ["Beneden", "MHI Beneden"]);
+
+  return getCapability(mhi, "measure_temperature.outdoor");
+}
+
+
+async function runCarTracker(env) {
+
+  const result =
+    await getManagerData(env, PATH_DEVICES);
+
+  const devices =
+    objectValues(result.data);
+
+  const sample =
+    readCarSample(devices, houseOutsideFromDevices(devices));
+
+  if (!sample.carFound && !sample.chargerFound) {
+    return { stored: false, reason: "Auto en laadpaal niet gevonden.", sample };
+  }
+
+  const tracker =
+    applyCarSample(await loadCarTracker(env), sample);
+
+  await saveCarTracker(env, tracker);
+
+  return { stored: true, samples: tracker.samples, sample };
+}
+
+
+function forecastTemperatureToday(weather) {
+
+  const today =
+    weather?.today;
+
+  if (today && finite(today.min) && finite(today.max)) {
+    return (Number(today.min) + Number(today.max)) / 2;
+  }
+
+  return weather?.current?.temperature ?? null;
+}
+
+
+async function handleCar(env) {
+
+  try {
+
+    const [deviceResult, tracker, weather] =
+      await Promise.all([
+        getManagerData(env, PATH_DEVICES),
+        loadCarTracker(env),
+        fetchOpenMeteoWeather(env, false)
+      ]);
+
+    const devices =
+      objectValues(deviceResult.data);
+
+    const sample =
+      readCarSample(devices, houseOutsideFromDevices(devices));
+
+    return jsonResponse({
+      success: true,
+      car: buildCarDashboard(tracker, sample, forecastTemperatureToday(weather))
+    });
+
+  } catch (error) {
+
+    return jsonResponse({ success: false, error: error.message }, 500);
+  }
+}
+
+
+async function handleCarDebug(env, url) {
+
+  try {
+
+    const result =
+      await getManagerData(env, PATH_DEVICES);
+
+    const devices =
+      objectValues(result.data);
+
+    const describe = device =>
+      device
+        ? {
+            name: device.name,
+            id: device.id,
+            capabilities: Object.entries(device.capabilitiesObj || {}).map(
+              ([id, cap]) => ({ id, title: cap?.title ?? null, value: cap?.value ?? null, units: cap?.units ?? null })
+            )
+          }
+        : null;
+
+    const car =
+      findDeviceByNamePart(devices, CAR.deviceNames);
+
+    const charger =
+      findDeviceByNamePart(devices, CAR.chargerNames);
+
+    const mapping = {};
+
+    for (const [key, spec] of Object.entries(CAR_CAPS)) {
+      mapping["car." + key] = readCap(car, spec);
+    }
+
+    for (const [key, spec] of Object.entries(CHARGER_CAPS)) {
+      mapping["charger." + key] = readCap(charger, spec);
+    }
+
+    let sampleResult =
+      null;
+
+    if (url.searchParams.get("sample") === "1") {
+      sampleResult = await runCarTracker(env);
+    }
+
+    return jsonResponse({
+      success: true,
+      mapping,
+      sampleResult,
+      car: describe(car),
+      charger: describe(charger)
+    });
+
+  } catch (error) {
+
+    return jsonResponse({ success: false, error: error.message }, 500);
+  }
+}
+
+
+// ============================================================
 // 14. DASHBOARD DATA
 // ============================================================
 
@@ -3226,7 +4257,8 @@ async function buildDashboardData(env) {
     deviceResult,
     zoneResult,
     logicResult,
-    openMeteoWeather
+    openMeteoWeather,
+    carTracker
   ] =
     await Promise.all([
       getManagerData(
@@ -3247,7 +4279,9 @@ async function buildDashboardData(env) {
       fetchOpenMeteoWeather(
         env,
         false
-      )
+      ),
+
+      loadCarTracker(env)
     ]);
 
   const devices =
@@ -3450,6 +4484,18 @@ async function buildDashboardData(env) {
     getCapability(
       mhi,
       "measure_temperature.outdoor"
+    );
+
+  const car =
+    buildCarDashboard(
+      carTracker,
+      readCarSample(
+        devices,
+        outsideTemperature
+      ),
+      forecastTemperatureToday(
+        openMeteoWeather
+      )
     );
 
   const temperatureTrend =
@@ -4046,6 +5092,8 @@ async function buildDashboardData(env) {
     weather:
       openMeteoWeather,
 
+    car,
+
     energy: {
       currentPower:
         getCapability(
@@ -4179,6 +5227,88 @@ async function buildDashboardData(env) {
 // 15. DASHBOARD CACHE
 // ============================================================
 
+// Zuinig cachen (V2.15):
+// - Snelle cache (30 s) in de Cloudflare Cache API: gratis, geen KV-schrijfacties.
+// - KV alleen als noodkopie voor als Homey even onbereikbaar is,
+//   hooguit één keer per DASHBOARD_KV_SAVE_INTERVAL_MS geschreven.
+// - Quick actions wissen alleen de snelle cache (geen KV-delete meer).
+
+const DASHBOARD_EDGE_CACHE_URL =
+  new URL(REDIRECT_URI).origin + "/__cache/dashboard-v2";
+
+const DASHBOARD_KV_SAVE_INTERVAL_MS =
+  10 * 60 * 1000;
+
+
+function dashboardEdgeRequest() {
+
+  return new Request(
+    DASHBOARD_EDGE_CACHE_URL
+  );
+}
+
+
+async function loadEdgeDashboardCache() {
+
+  try {
+
+    const response =
+      await caches.default.match(
+        dashboardEdgeRequest()
+      );
+
+    return response
+      ? await response.json()
+      : null;
+
+  } catch {
+    return null;
+  }
+}
+
+
+async function saveEdgeDashboardCache(cache) {
+
+  try {
+
+    await caches.default.put(
+      dashboardEdgeRequest(),
+      new Response(
+        JSON.stringify(cache),
+        {
+          headers: {
+            "Content-Type":
+              "application/json",
+
+            // Bewaren tot de stale-grens; vers/oud bepaalt cachedAt.
+            "Cache-Control":
+              "max-age=" +
+              Math.round(DASHBOARD_CACHE_STALE_MS / 1000)
+          }
+        }
+      )
+    );
+
+  } catch {
+    // Cache API niet beschikbaar (bijv. editor-preview): gewoon doorgaan.
+  }
+}
+
+
+async function deleteEdgeDashboardCache() {
+
+  try {
+
+    await caches.default.delete(
+      dashboardEdgeRequest()
+    );
+
+  } catch {
+    // negeren
+  }
+}
+
+
 async function loadDashboardCache(env) {
 
   const raw =
@@ -4198,17 +5328,21 @@ async function loadDashboardCache(env) {
 }
 
 
-async function saveDashboardCache(
+async function saveDashboardBackupIfDue(
   env,
-  payload
+  cache
 ) {
 
-  const cache = {
-    cachedAt:
-      Date.now(),
+  const backup =
+    await loadDashboardCache(env);
 
-    payload
-  };
+  if (
+    backup?.cachedAt &&
+    cache.cachedAt - backup.cachedAt <
+      DASHBOARD_KV_SAVE_INTERVAL_MS
+  ) {
+    return false;
+  }
 
   await env.HOMEY_KV.put(
     DASHBOARD_CACHE_KEY,
@@ -4219,33 +5353,39 @@ async function saveDashboardCache(
     }
   );
 
-  return cache;
+  return true;
+}
+
+
+function cacheAgeOf(cache) {
+
+  return cache?.cachedAt
+    ? Date.now() - cache.cachedAt
+    : Infinity;
 }
 
 
 async function handleDashboard(
   env,
-  force = false
+  force = false,
+  ctx = null
 ) {
 
-  const cached =
-    await loadDashboardCache(env);
+  const edge =
+    await loadEdgeDashboardCache();
 
-  const cacheAge =
-    cached?.cachedAt
-      ? Date.now() -
-        cached.cachedAt
-      : Infinity;
+  const edgeAge =
+    cacheAgeOf(edge);
 
   if (
     !force &&
-    cached?.payload &&
-    cacheAge <
+    edge?.payload &&
+    edgeAge <
       DASHBOARD_CACHE_FRESH_MS
   ) {
 
     return jsonResponse({
-      ...cached.payload,
+      ...edge.payload,
 
       source:
         "cache",
@@ -4254,7 +5394,7 @@ async function handleDashboard(
         false,
 
       cacheAgeMs:
-        cacheAge
+        edgeAge
     });
   }
 
@@ -4263,10 +5403,26 @@ async function handleDashboard(
     const payload =
       await buildDashboardData(env);
 
-    await saveDashboardCache(
-      env,
+    const cache = {
+      cachedAt:
+        Date.now(),
+
       payload
-    );
+    };
+
+    const persist =
+      Promise.all([
+        saveEdgeDashboardCache(cache),
+        saveDashboardBackupIfDue(env, cache)
+      ]).catch(
+        error => console.error("Dashboard cache save failed:", error.message)
+      );
+
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(persist);
+    } else {
+      await persist;
+    }
 
     return jsonResponse({
       ...payload,
@@ -4282,6 +5438,20 @@ async function handleDashboard(
     });
 
   } catch (error) {
+
+    let cached =
+      edge;
+
+    let cacheAge =
+      edgeAge;
+
+    if (
+      !cached?.payload ||
+      cacheAge >= DASHBOARD_CACHE_STALE_MS
+    ) {
+      cached = await loadDashboardCache(env);
+      cacheAge = cacheAgeOf(cached);
+    }
 
     if (
       cached?.payload &&
@@ -4578,6 +5748,7 @@ Reconnect via:
 async function handleClearCache(env) {
 
   await Promise.all([
+    deleteEdgeDashboardCache(),
     env.HOMEY_KV.delete(
       DASHBOARD_CACHE_KEY
     ),
@@ -6456,6 +7627,33 @@ footer {
   white-space:nowrap;
 }
 
+/* V2.14 Auto-kaart */
+.car-card { padding:14px 15px; }
+.car-card .card-header { margin-bottom:8px; }
+.car-card .eyebrow { font-size:11px; }
+.car-card .card-title { font-size:17px; }
+.car-hero { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; }
+.car-range { font-size:42px; font-weight:320; line-height:1; letter-spacing:-.06em; font-variant-numeric:tabular-nums; }
+.car-range-unit { color:var(--soft); font-size:15px; letter-spacing:0; }
+.car-caption { margin:4px 0 9px; color:var(--faint); font-size:10px; text-transform:uppercase; }
+.car-soc { text-align:right; }
+.car-soc-value { font-size:18px; font-weight:680; }
+.car-soc-bar { width:74px; height:6px; margin-top:5px; border-radius:999px; overflow:hidden; background:rgba(255,255,255,.07); }
+.car-soc-fill { height:100%; border-radius:inherit; background:linear-gradient(90deg,#16a34a,#4ade80); }
+.car-card .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+.car-card .metric { padding:7px 8px; }
+.car-card .metric-label { font-size:10px; }
+.car-card .metric-value { font-size:13px; }
+.car-sub { margin-top:2px; color:var(--faint); font-size:10px; font-weight:500; }
+.car-session { margin-top:8px; padding:9px 10px; border-radius:12px; background:rgba(255,255,255,.03); color:var(--soft); font-size:11px; line-height:1.45; }
+.car-session strong { color:var(--text); font-weight:650; }
+.car-tag { display:inline-block; margin-right:5px; padding:2px 6px; border-radius:999px; font-size:9px; font-weight:750; text-transform:uppercase; color:#93c5fd; background:var(--blue-soft); }
+.car-tag.away { color:#fdba74; background:var(--orange-soft); }
+.car-chart { margin-top:9px; }
+.car-chart-title { display:flex; justify-content:space-between; color:var(--faint); font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+.car-chart svg { display:block; width:100%; height:auto; margin-top:5px; }
+.car-chart-note { margin-top:4px; color:var(--faint); font-size:10px; line-height:1.4; }
+
 </style>
 </head>
 
@@ -7100,6 +8298,90 @@ footer {
 
   </article>
 
+<article class="card car-card">
+
+    <div class="card-header">
+
+      <div>
+        <div class="eyebrow">
+          Auto
+        </div>
+
+        <h2 id="carTitle" class="card-title">
+          ID.7
+        </h2>
+      </div>
+
+      <div
+        id="carBadge"
+        class="badge"
+      >
+        --
+      </div>
+
+    </div>
+
+    <div class="car-hero">
+
+      <div>
+        <span id="carPredicted" class="car-range">--</span>
+        <span class="car-range-unit">km</span>
+      </div>
+
+      <div class="car-soc">
+        <div id="carSoc" class="car-soc-value">--</div>
+        <div class="car-soc-bar"><div id="carSocFill" class="car-soc-fill" style="width:0%"></div></div>
+      </div>
+
+    </div>
+
+    <div id="carCaption" class="car-caption">
+      voorspeld bereik
+    </div>
+
+    <div class="metrics">
+
+      <div class="metric">
+        <div class="metric-label">Vandaag</div>
+        <div id="carToday" class="metric-value">--</div>
+        <div id="carTodaySub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Gem. 7 dagen</div>
+        <div id="carWeek" class="metric-value">--</div>
+        <div id="carWeekSub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Gem. per dag (30 d)</div>
+        <div id="carMonth" class="metric-value">--</div>
+        <div id="carMonthSub" class="car-sub">--</div>
+      </div>
+
+      <div class="metric">
+        <div class="metric-label">Bij laadlimiet</div>
+        <div id="carTarget" class="metric-value">--</div>
+        <div id="carTargetSub" class="car-sub">--</div>
+      </div>
+
+    </div>
+
+    <div id="carSession" class="car-session">
+      Nog geen laadbeurt vastgelegd.
+    </div>
+
+    <div class="car-chart">
+      <div class="car-chart-title">
+        <span>Verbruik vs buitentemperatuur</span>
+        <span id="carModelBadge">--</span>
+      </div>
+      <div id="carChart"></div>
+      <div id="carModelNote" class="car-chart-note"></div>
+    </div>
+
+  </article>
+
 <article class="card upstairs">
 
     <div class="card-header">
@@ -7175,7 +8457,7 @@ footer {
   </div>
 
   <div>
-    Homey Control Center V2.13 · refresh 30 sec
+    Homey Control Center V2.15 · refresh 30 sec
   </div>
 
 </footer>
@@ -8233,6 +9515,161 @@ function renderBrain(data) {
     '<div class="brain-detail">' + (warningCount ? 'Controleer de beveiligingsstatus.' : 'Geen beveiligingsmeldingen.') + '</div>';
 }
 
+function formatShortDateTime(value) {
+  if (!value) return "--";
+  var date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "--";
+  return date.toLocaleDateString("nl-NL", { weekday: "short", day: "numeric", month: "short" }) +
+    " " + date.toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+}
+
+function renderCarChart(model) {
+  var points = (model && model.points) || [];
+  if (!points.length) {
+    el("carChart").innerHTML = "";
+    return;
+  }
+
+  var W = 300, H = 120, L = 28, R = 8, T = 8, B = 20;
+  var temps = points.map(function(p) { return p.temp; });
+  var cons = points.map(function(p) { return p.kwhPer100; });
+  var xMin = Math.floor(Math.min.apply(null, temps.concat([0])) - 2);
+  var xMax = Math.ceil(Math.max.apply(null, temps.concat([20])) + 2);
+  var yMin = Math.floor(Math.min.apply(null, cons.concat([14])) - 1);
+  var yMax = Math.ceil(Math.max.apply(null, cons.concat([24])) + 1);
+
+  function x(v) { return L + (v - xMin) / (xMax - xMin) * (W - L - R); }
+  function y(v) { return T + (1 - (v - yMin) / (yMax - yMin)) * (H - T - B); }
+
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Verbruik tegen buitentemperatuur">';
+
+  [yMin, Math.round((yMin + yMax) / 2), yMax].forEach(function(v) {
+    svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,.06)"/>' +
+      '<text x="' + (L - 5) + '" y="' + (y(v) + 3) + '" fill="#687587" font-size="9" text-anchor="end">' + v + '</text>';
+  });
+
+  var step = (xMax - xMin) > 24 ? 10 : 5;
+  for (var t = Math.ceil(xMin / step) * step; t <= xMax; t += step) {
+    svg += '<text x="' + x(t) + '" y="' + (H - 6) + '" fill="#687587" font-size="9" text-anchor="middle">' + t + '°</text>';
+  }
+
+  var maxKm = Math.max.apply(null, points.map(function(p) { return p.km || 1; }));
+  points.forEach(function(p, index) {
+    var r = 2.5 + 3 * Math.sqrt((p.km || 1) / maxKm);
+    var recent = index >= points.length - 7;
+    svg += '<circle cx="' + x(p.temp) + '" cy="' + y(p.kwhPer100) + '" r="' + r.toFixed(1) + '" fill="' +
+      (recent ? "#60a5fa" : "rgba(96,165,250,.45)") + '"><title>' + escapeHtml(p.date) + ': ' +
+      formatNumber(p.kwhPer100, 1) + ' kWh/100 km bij ' + formatNumber(p.temp, 1) + ' °C (' + formatNumber(p.km, 0) + ' km)</title></circle>';
+  });
+
+  if (model.ready) {
+    var a = model.intercept, b = model.slope;
+    svg += '<line x1="' + x(xMin) + '" y1="' + y(a + b * xMin) + '" x2="' + x(xMax) + '" y2="' + y(a + b * xMax) +
+      '" stroke="#fb923c" stroke-width="2" stroke-linecap="round" opacity=".9"/>';
+  }
+
+  svg += '</svg>';
+  el("carChart").innerHTML = svg;
+}
+
+function laadrendement(session, capacity) {
+  if (session.where === "onderweg") return "";
+  if (!(session.kwh > 0) || session.socStart === null || session.socStart === undefined ||
+      session.socAfter === null || session.socAfter === undefined) return "";
+  var gain = session.socAfter - session.socStart;
+  if (gain <= 0) return "";
+  var inBattery = gain / 100 * capacity;
+  var efficiency = Math.min(100, inBattery / session.kwh * 100);
+  return "<br>+" + formatNumber(gain, 0) + " % in de accu (≈ " + formatNumber(inBattery, 1) +
+    " kWh) · laadrendement " + formatNumber(efficiency, 0) + " %";
+}
+
+function renderCar(data) {
+  var car = data.car;
+  var card = document.querySelector(".car-card");
+  if (!card) return;
+
+  if (!car || !car.available) {
+    el("carBadge").textContent = "--";
+    el("carCaption").textContent = (car && car.message) || "Auto niet gevonden";
+    return;
+  }
+
+  var live = car.live || {};
+  var prediction = car.prediction || {};
+  var model = car.model || {};
+
+  el("carTitle").textContent = car.name || "Auto";
+
+  var charging = car.charging;
+  el("carBadge").textContent = charging
+    ? (charging.where === "onderweg" ? "Laadt onderweg" : "Laadt thuis")
+    : live.plugged ? "Aangesloten" : "Geparkeerd";
+
+  var predicted = prediction.rangeNow;
+  el("carPredicted").textContent = predicted !== null && predicted !== undefined
+    ? formatNumber(predicted, 0)
+    : formatNumber(live.range, 0);
+
+  el("carCaption").textContent = predicted !== null && predicted !== undefined
+    ? "voorspeld bij " + formatTemperature(prediction.temperature) + " · auto zegt " + formatNumber(live.range, 0) + " km"
+    : "bereik volgens auto · voorspelling volgt na " + (model.needed || 5) + " ritdagen";
+
+  el("carSoc").textContent = live.soc === null || live.soc === undefined ? "--" : formatNumber(live.soc, 0) + " %";
+  el("carSocFill").style.width = Math.max(0, Math.min(100, Number(live.soc) || 0)) + "%";
+
+  var today = car.today || {};
+  el("carToday").textContent = formatNumber(today.km, 0) + " km";
+  el("carTodaySub").textContent = today.kwhPer100 !== null && today.kwhPer100 !== undefined
+    ? formatNumber(today.kwhPer100, 1) + " kWh/100 km"
+    : formatNumber(today.kwh, 1) + " kWh";
+
+  var week = car.week || {};
+  el("carWeek").textContent = week.kwhPer100 !== null && week.kwhPer100 !== undefined
+    ? formatNumber(week.kwhPer100, 1) + " kWh/100"
+    : "--";
+  el("carWeekSub").textContent = formatNumber(week.kmPerDay, 0) + " km/dag";
+
+  var month = car.month || {};
+  el("carMonth").textContent = formatNumber(month.kwhPerDay, 1) + " kWh";
+  el("carMonthSub").textContent = "thuis " + formatNumber(month.homeKwh, 0) + " · onderweg " + formatNumber(month.awayKwh, 0) + " kWh";
+
+  el("carTarget").textContent = prediction.rangeAtTarget ? formatNumber(prediction.rangeAtTarget, 0) + " km" : "--";
+  el("carTargetSub").textContent = "laden tot " + formatNumber(live.target, 0) + " %";
+
+  var session = car.lastSession || {};
+  var sessionHtml;
+  if (charging) {
+    sessionHtml = '<span class="car-tag' + (charging.where === "onderweg" ? " away" : "") + '">' + escapeHtml(charging.where) + '</span>' +
+      'Laden sinds <strong>' + escapeHtml(formatShortDateTime(charging.since)) + '</strong> · ' +
+      formatNumber(charging.kwh, 1) + ' kWh' +
+      (live.chargerPowerKw ? ' · ' + formatNumber(live.chargerPowerKw, 1) + ' kW' : '');
+  } else if (session.end) {
+    sessionHtml = '<span class="car-tag' + (session.where === "onderweg" ? " away" : "") + '">' + escapeHtml(session.where || "thuis") + '</span>' +
+      'Laatste laadbeurt <strong>' + escapeHtml(formatShortDateTime(session.end)) + '</strong><br>' +
+      formatNumber(session.kwh, 1) + ' kWh · daarna <strong>' + formatNumber(session.socAfter, 0) + ' %</strong> en <strong>' +
+      formatNumber(session.rangeAfter, 0) + ' km</strong> bereik' +
+      laadrendement(session, car.capacityKwh);
+  } else {
+    sessionHtml = 'Nog geen laadbeurt vastgelegd' +
+      (session.kwh ? ' · laatste sessie volgens laadpaal ' + formatNumber(session.kwh, 1) + ' kWh' : '') + '.';
+  }
+  el("carSession").innerHTML = sessionHtml;
+
+  el("carModelBadge").textContent = model.ready
+    ? (model.n + " dagen · R² " + formatNumber(model.r2, 2))
+    : ((model.n || 0) + "/" + (model.needed || 5) + " dagen");
+
+  el("carModelNote").textContent = model.ready
+    ? (model.slope < 0
+        ? "Per graad kouder ca. " + formatNumber(-model.slope, 2) + " kWh/100 km meer"
+        : "Nog geen duidelijk temperatuureffect") +
+      " · bij " + formatTemperature(prediction.temperature) + " verwacht " + formatNumber(prediction.kwhPer100, 1) + " kWh/100 km"
+    : "Het model leert van ritdagen met minstens 10 km. Elke stip is één dag.";
+
+  renderCarChart(model);
+}
+
 function renderDashboard(data) {
 
   latestData =
@@ -8257,6 +9694,8 @@ function renderDashboard(data) {
   renderHome(data);
 
   renderEnergy(data);
+
+  renderCar(data);
 
   renderAirzone(data);
 
@@ -8591,6 +10030,8 @@ API:
 /api/logic
 /api/homeys
 /api/session
+/api/car
+/api/car/debug  (?sample=1 voor een meting nu)
 
 Authentication:
 /auth/login
@@ -8609,9 +10050,29 @@ Cache:
 
 export default {
 
+  // Cron Trigger (wrangler.jsonc of Cloudflare -> Settings -> Triggers):
+  // legt elke 15 minuten de stand van auto en laadpaal vast.
+  async scheduled(
+    event,
+    env,
+    ctx
+  ) {
+
+    if (getConfigurationError(env)) {
+      return;
+    }
+
+    ctx.waitUntil(
+      runCarTracker(env).catch(
+        error => console.error("Car tracker failed:", error.message)
+      )
+    );
+  },
+
   async fetch(
     request,
-    env
+    env,
+    ctx
   ) {
 
     const url =
@@ -8795,6 +10256,25 @@ export default {
     }
 
     if (
+      url.pathname === "/api/car"
+    ) {
+
+      return await handleCar(
+        env
+      );
+    }
+
+    if (
+      url.pathname === "/api/car/debug"
+    ) {
+
+      return await handleCarDebug(
+        env,
+        url
+      );
+    }
+
+    if (
       url.pathname === "/api/dashboard"
     ) {
 
@@ -8802,7 +10282,8 @@ export default {
         env,
         url.searchParams.get(
           "refresh"
-        ) === "1"
+        ) === "1",
+        ctx
       );
     }
 
@@ -8829,6 +10310,8 @@ export default {
           "/api/devices",
           "/api/zones",
           "/api/logic",
+          "/api/car",
+          "/api/car/debug",
           "/api/dashboard"
         ]
       },

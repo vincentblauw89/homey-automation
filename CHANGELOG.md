@@ -2,6 +2,29 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.15.0 - 2026-12-13
+
+### Changed
+
+- Dashboardcache zuiniger: de snelle cache (30 s) staat nu in de Cloudflare Cache API
+  in plaats van KV. KV is alleen nog een noodkopie, hooguit eens per 10 minuten
+  geschreven (max. 144 per dag in plaats van 2.880 bij een dashboard dat de hele dag open staat).
+- Quick actions wissen alleen de snelle cache; geen KV-delete meer per actie.
+- Totaal KV-schrijfacties per dag nu ca. 290 (dashboard 144, weer 48, auto 96),
+  ruim onder de gratis limiet van 1.000.
+
+## Home Control Center - 2.14.0 - 2026-12-12
+
+### Added
+
+- Auto-kaart: voorspeld bereik bij de temperatuur van vandaag, accuniveau,
+  verbruik vandaag en gemiddeld over 7 en 30 dagen, laatste laadbeurt (thuis of
+  onderweg) met bereik erna, en een grafiek van verbruik tegen buitentemperatuur.
+- Cron Trigger elke 15 minuten die ID.7 en Peblar vastlegt in KV.
+- Laden onderweg wordt herkend (accuniveau stijgt, Peblar staat stil) en niet als
+  verbruik geteld.
+- Endpoints `/api/car` en `/api/car/debug` (met `?sample=1`).
+
 ## Home Control Center - 2.13.0 - 2026-12-12
 
 ### Added
