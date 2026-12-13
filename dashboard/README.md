@@ -47,6 +47,13 @@ Controle: `/api/car/debug` toont welke Homey-capabilities gekoppeld zijn;
 Bij deployen via de Cloudflare-editor: voeg de cron toe onder
 Settings -> Triggers -> Cron Triggers.
 
+## Cache (V2.15)
+
+- Snelle cache (30 s): Cloudflare Cache API, kost geen KV-schrijfacties.
+- Noodkopie in KV (`homey_dashboard_with_airzone_v1`): hooguit eens per 10 minuten,
+  gebruikt als Homey tijdelijk onbereikbaar is (tot 15 minuten oud).
+- `/cache/clear` wist beide.
+
 ## Endpoints
 
 `/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,

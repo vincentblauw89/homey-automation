@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.14
+// Cloudflare Worker with Airzone integration - Dashboard V2.15
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
 // Required Cloudflare bindings:
@@ -2442,7 +2442,8 @@ async function getActionRequestValue(request) {
 }
 
 async function clearDashboardCache(env) {
-  await env.HOMEY_KV.delete(DASHBOARD_CACHE_KEY);
+  // Alleen de snelle cache: kost geen KV-schrijfactie.
+  await deleteEdgeDashboardCache();
 }
 
 async function handleLogicToggleAction(env, request, variableName, actionName) {
@@ -5226,6 +5227,88 @@ async function buildDashboardData(env) {
 // 15. DASHBOARD CACHE
 // ============================================================
 
+// Zuinig cachen (V2.15):
+// - Snelle cache (30 s) in de Cloudflare Cache API: gratis, geen KV-schrijfacties.
+// - KV alleen als noodkopie voor als Homey even onbereikbaar is,
+//   hooguit één keer per DASHBOARD_KV_SAVE_INTERVAL_MS geschreven.
+// - Quick actions wissen alleen de snelle cache (geen KV-delete meer).
+
+const DASHBOARD_EDGE_CACHE_URL =
+  new URL(REDIRECT_URI).origin + "/__cache/dashboard-v2";
+
+const DASHBOARD_KV_SAVE_INTERVAL_MS =
+  10 * 60 * 1000;
+
+
+function dashboardEdgeRequest() {
+
+  return new Request(
+    DASHBOARD_EDGE_CACHE_URL
+  );
+}
+
+
+async function loadEdgeDashboardCache() {
+
+  try {
+
+    const response =
+      await caches.default.match(
+        dashboardEdgeRequest()
+      );
+
+    return response
+      ? await response.json()
+      : null;
+
+  } catch {
+    return null;
+  }
+}
+
+
+async function saveEdgeDashboardCache(cache) {
+
+  try {
+
+    await caches.default.put(
+      dashboardEdgeRequest(),
+      new Response(
+        JSON.stringify(cache),
+        {
+          headers: {
+            "Content-Type":
+              "application/json",
+
+            // Bewaren tot de stale-grens; vers/oud bepaalt cachedAt.
+            "Cache-Control":
+              "max-age=" +
+              Math.round(DASHBOARD_CACHE_STALE_MS / 1000)
+          }
+        }
+      )
+    );
+
+  } catch {
+    // Cache API niet beschikbaar (bijv. editor-preview): gewoon doorgaan.
+  }
+}
+
+
+async function deleteEdgeDashboardCache() {
+
+  try {
+
+    await caches.default.delete(
+      dashboardEdgeRequest()
+    );
+
+  } catch {
+    // negeren
+  }
+}
+
+
 async function loadDashboardCache(env) {
 
   const raw =
@@ -5245,17 +5328,21 @@ async function loadDashboardCache(env) {
 }
 
 
-async function saveDashboardCache(
+async function saveDashboardBackupIfDue(
   env,
-  payload
+  cache
 ) {
 
-  const cache = {
-    cachedAt:
-      Date.now(),
+  const backup =
+    await loadDashboardCache(env);
 
-    payload
-  };
+  if (
+    backup?.cachedAt &&
+    cache.cachedAt - backup.cachedAt <
+      DASHBOARD_KV_SAVE_INTERVAL_MS
+  ) {
+    return false;
+  }
 
   await env.HOMEY_KV.put(
     DASHBOARD_CACHE_KEY,
@@ -5266,33 +5353,39 @@ async function saveDashboardCache(
     }
   );
 
-  return cache;
+  return true;
+}
+
+
+function cacheAgeOf(cache) {
+
+  return cache?.cachedAt
+    ? Date.now() - cache.cachedAt
+    : Infinity;
 }
 
 
 async function handleDashboard(
   env,
-  force = false
+  force = false,
+  ctx = null
 ) {
 
-  const cached =
-    await loadDashboardCache(env);
+  const edge =
+    await loadEdgeDashboardCache();
 
-  const cacheAge =
-    cached?.cachedAt
-      ? Date.now() -
-        cached.cachedAt
-      : Infinity;
+  const edgeAge =
+    cacheAgeOf(edge);
 
   if (
     !force &&
-    cached?.payload &&
-    cacheAge <
+    edge?.payload &&
+    edgeAge <
       DASHBOARD_CACHE_FRESH_MS
   ) {
 
     return jsonResponse({
-      ...cached.payload,
+      ...edge.payload,
 
       source:
         "cache",
@@ -5301,7 +5394,7 @@ async function handleDashboard(
         false,
 
       cacheAgeMs:
-        cacheAge
+        edgeAge
     });
   }
 
@@ -5310,10 +5403,26 @@ async function handleDashboard(
     const payload =
       await buildDashboardData(env);
 
-    await saveDashboardCache(
-      env,
+    const cache = {
+      cachedAt:
+        Date.now(),
+
       payload
-    );
+    };
+
+    const persist =
+      Promise.all([
+        saveEdgeDashboardCache(cache),
+        saveDashboardBackupIfDue(env, cache)
+      ]).catch(
+        error => console.error("Dashboard cache save failed:", error.message)
+      );
+
+    if (ctx?.waitUntil) {
+      ctx.waitUntil(persist);
+    } else {
+      await persist;
+    }
 
     return jsonResponse({
       ...payload,
@@ -5329,6 +5438,20 @@ async function handleDashboard(
     });
 
   } catch (error) {
+
+    let cached =
+      edge;
+
+    let cacheAge =
+      edgeAge;
+
+    if (
+      !cached?.payload ||
+      cacheAge >= DASHBOARD_CACHE_STALE_MS
+    ) {
+      cached = await loadDashboardCache(env);
+      cacheAge = cacheAgeOf(cached);
+    }
 
     if (
       cached?.payload &&
@@ -5625,6 +5748,7 @@ Reconnect via:
 async function handleClearCache(env) {
 
   await Promise.all([
+    deleteEdgeDashboardCache(),
     env.HOMEY_KV.delete(
       DASHBOARD_CACHE_KEY
     ),
@@ -8333,7 +8457,7 @@ footer {
   </div>
 
   <div>
-    Homey Control Center V2.14 · refresh 30 sec
+    Homey Control Center V2.15 · refresh 30 sec
   </div>
 
 </footer>
@@ -9947,7 +10071,8 @@ export default {
 
   async fetch(
     request,
-    env
+    env,
+    ctx
   ) {
 
     const url =
@@ -10157,7 +10282,8 @@ export default {
         env,
         url.searchParams.get(
           "refresh"
-        ) === "1"
+        ) === "1",
+        ctx
       );
     }
 

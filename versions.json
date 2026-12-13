@@ -1,7 +1,7 @@
 {
   "repository": "homey-automation",
   "environment": "production",
-  "updated": "2026-12-12",
+  "updated": "2026-12-13",
   "components": {
     "sensibo": {
       "name": "Sensibo Climate Controller",
@@ -35,7 +35,7 @@
     },
     "dashboard": {
       "name": "Home Control Center (Cloudflare Worker)",
-      "version": "2.14.0",
+      "version": "2.15.0",
       "path": "dashboard/worker.js"
     }
   }
