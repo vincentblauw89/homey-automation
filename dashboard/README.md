@@ -54,6 +54,12 @@ Settings -> Triggers -> Cron Triggers.
   gebruikt als Homey tijdelijk onbereikbaar is (tot 15 minuten oud).
 - `/cache/clear` wist beide.
 
+## Afbeeldingen (V2.18)
+
+Bronbestanden in `dashboard/assets/` (`house-bg.webp` achtergrond, `id7.webp` Auto-kaart).
+Na vervangen: `node tools/embed-assets.js` en `ASSET_VERSION` in `worker.js` ophogen
+(bijv. `v2`, ook in de CSS-URL's), zodat browsers de nieuwe versie laden.
+
 ## Endpoints
 
 `/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,
