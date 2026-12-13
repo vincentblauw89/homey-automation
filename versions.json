@@ -32,6 +32,11 @@
       "name": "KPN Radio",
       "version": "1.2.0",
       "path": "scripts/media/kpn-radio.js"
+    },
+    "dashboard": {
+      "name": "Home Control Center (Cloudflare Worker)",
+      "version": "2.13.0",
+      "path": "dashboard/worker.js"
     }
   }
 }

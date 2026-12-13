@@ -2,6 +2,15 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.13.0 - 2026-12-12
+
+### Added
+
+- Cloudflare Worker `homey-api` (dashboard V2.13) onder versiebeheer gebracht in
+  `dashboard/`, ongewijzigd overgenomen uit de Cloudflare-editor.
+- `dashboard/wrangler.jsonc` voor deployen met `npx wrangler deploy`
+  (KV-namespace-ID en compatibility date nog invullen).
+
 ## KPN Radio - 1.2.0 - 2026-12-12
 
 ### Fixed
