@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.19
+// Cloudflare Worker with Airzone integration - Dashboard V2.20
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -3073,6 +3073,16 @@ function mapOpenMeteoPayload(raw) {
     });
   }
 
+  const hours24 = [];
+  for (let index = currentHourlyIndex; index < Math.min(times.length, currentHourlyIndex + 25); index += 1) {
+    hours24.push({
+      time: times[index],
+      temperature: weatherArrayValue(hourly, "temperature_2m", index),
+      precipitationProbability: weatherArrayValue(hourly, "precipitation_probability", index),
+      precipitation: weatherArrayValue(hourly, "precipitation", index)
+    });
+  }
+
   const dailyItems = [];
   const dates = Array.isArray(daily.time) ? daily.time : [];
   for (let index = 0; index < dates.length; index += 1) {
@@ -3121,6 +3131,7 @@ function mapOpenMeteoPayload(raw) {
     today: dailyItems[0] || null,
     nextRain,
     nextHours,
+    hours24,
     daily: dailyItems
   };
 }
@@ -3254,6 +3265,16 @@ const CAR = {
 
   minModelPoints:
     5,
+
+  // Voorwaarden voor een temperatuurtrend (anders gewogen gemiddelde).
+  minTrendPoints:
+    10,
+
+  minTrendSpread:
+    5,
+
+  minTrendR2:
+    0.2,
 
   modelDays:
     120,
@@ -3880,8 +3901,18 @@ function fitConsumptionModel(points) {
   const temps =
     usable.map(p => p.temp);
 
+  const tempSpread =
+    Math.max(...usable.map(p => p.temp)) - Math.min(...usable.map(p => p.temp));
+
+  // Pas een temperatuurtrend gebruiken als die echt iets zegt; anders het gemiddelde.
+  const trusted =
+    usable.length >= CAR.minTrendPoints &&
+    tempSpread >= CAR.minTrendSpread &&
+    r2 >= CAR.minTrendR2;
+
   return {
     ready: true,
+    trusted,
     n: usable.length,
     slope: round(slope, 3),
     intercept: round(intercept, 2),
@@ -3904,7 +3935,9 @@ function predictConsumption(model, temperature) {
     Math.min(model.tempMax + 5, Math.max(model.tempMin - 5, Number(temperature)));
 
   const value =
-    model.intercept + model.slope * t;
+    model.trusted
+      ? model.intercept + model.slope * t
+      : model.meanConsumption;
 
   return Math.min(40, Math.max(10, value));
 }
@@ -8169,6 +8202,62 @@ body::before {
 @media (max-width:760px) { .secondary-grid { grid-template-columns:1fr; } }
 @media (max-width:760px) { .secondary-grid .lighting .rooms { grid-template-columns:1fr; } }
 
+
+/* V2.20 Hamburgermenu op elk scherm, grafieken vullen de kaarten */
+.actions-menu-button { display:flex !important; }
+.quick-actions { display:none !important; }
+.quick-actions.menu-open {
+  display:grid !important;
+  position:fixed;
+  top:84px;
+  right:max(16px, calc((100vw - 1550px) / 2 + 22px));
+  left:auto;
+  z-index:40;
+  width:min(380px, calc(100vw - 24px));
+  max-height:calc(100vh - 100px);
+  overflow:auto;
+  grid-template-columns:1fr;
+  gap:6px;
+  margin:0;
+  padding:8px;
+  border:1px solid var(--border);
+  border-radius:18px;
+  background:#0c121b;
+  box-shadow:0 24px 60px rgba(0,0,0,.55);
+}
+.quick-actions.menu-open .quick-action { min-height:50px; }
+.quick-actions.menu-open .quick-sub,
+.quick-actions.menu-open .quick-state { display:block; }
+@media (max-width:760px) {
+  .quick-actions.menu-open { top:74px; left:12px; right:12px; width:auto; }
+}
+.primary-grid > .climate,
+.primary-grid > .weather-card {
+  display:flex;
+  flex-direction:column;
+}
+.fill-chart {
+  flex:1;
+  display:flex;
+  flex-direction:column;
+  min-height:150px;
+  margin-top:12px;
+}
+.fill-chart-body {
+  position:relative;
+  flex:1;
+  min-height:120px;
+  margin-top:6px;
+}
+.fill-chart-body svg { position:absolute; inset:0; width:100%; height:100%; margin:0; }
+.fill-chart-body .trend-empty { position:absolute; inset:0; }
+.weather-chart { padding-top:10px; border-top:1px solid rgba(255,255,255,.08); }
+.car-chart svg { max-height:150px; }
+@media (max-width:760px) {
+  .fill-chart { min-height:170px; flex:none; }
+  .fill-chart-body { min-height:140px; }
+}
+
 </style>
 </head>
 
@@ -8330,13 +8419,7 @@ body::before {
 
     <div id="climateContext" class="climate-context"></div>
 
-    <div class="trend-chart">
-      <div class="trend-chart-title">
-        <span>Temperatuurverloop</span>
-        <span id="trendChartRange">--</span>
-      </div>
-      <div id="climateTrendChart"></div>
-    </div>
+
 
     <div class="metrics">
 
@@ -8420,6 +8503,14 @@ body::before {
 
     </div>
 
+      <div class="fill-chart trend-chart">
+      <div class="trend-chart-title">
+        <span>Temperatuurverloop</span>
+        <span id="trendChartRange">--</span>
+      </div>
+      <div id="climateTrendChart" class="fill-chart-body"></div>
+    </div>
+
   </article>
 
 <article class="card weather-card">
@@ -8449,6 +8540,14 @@ body::before {
         <div class="weather-section-title">5 dagen</div>
         <div id="weatherDays" class="weather-days"></div>
       </div>
+    </div>
+
+    <div class="fill-chart weather-chart">
+      <div class="trend-chart-title">
+        <span>Komende 24 uur</span>
+        <span id="weatherChartNote">temperatuur · kans op neerslag</span>
+      </div>
+      <div id="weatherChart" class="fill-chart-body"></div>
     </div>
 </article>
 
@@ -8539,7 +8638,7 @@ body::before {
   </article>
 </section>
 
-<div class="section-label">Bediening en overige status</div>
+<div class="section-label">Overige status</div>
 
 <section id="quickActions" class="quick-actions">
   <button id="cookingAction" class="quick-action cooking" type="button">
@@ -8980,7 +9079,7 @@ body::before {
   </div>
 
   <div>
-    Homey Control Center V2.19 · refresh 30 sec
+    Homey Control Center V2.20 · refresh 30 sec
   </div>
 
 </footer>
@@ -10085,10 +10184,13 @@ function renderCarChart(model) {
       formatNumber(p.kwhPer100, 1) + ' kWh/100 km bij ' + formatNumber(p.temp, 1) + ' °C (' + formatNumber(p.km, 0) + ' km)</title></circle>';
   });
 
-  if (model.ready) {
+  if (model.ready && model.trusted) {
     var a = model.intercept, b = model.slope;
     svg += '<line x1="' + x(xMin) + '" y1="' + y(a + b * xMin) + '" x2="' + x(xMax) + '" y2="' + y(a + b * xMax) +
       '" stroke="#fb923c" stroke-width="2" stroke-linecap="round" opacity=".9"/>';
+  } else if (model.ready && model.meanConsumption) {
+    svg += '<line x1="' + x(xMin) + '" y1="' + y(model.meanConsumption) + '" x2="' + x(xMax) + '" y2="' + y(model.meanConsumption) +
+      '" stroke="#fb923c" stroke-width="1.5" stroke-dasharray="5 4" opacity=".8"/>';
   }
 
   svg += '</svg>';
@@ -10142,7 +10244,8 @@ function renderCar(data) {
     : formatNumber(live.range, 0);
 
   el("carCaption").textContent = predicted !== null && predicted !== undefined
-    ? "voorspeld bij " + formatTemperature(prediction.temperature) + " · auto zegt " + formatNumber(live.range, 0) + " km"
+    ? (model.trusted ? "voorspeld bij " + formatTemperature(prediction.temperature) : "op basis van gemeten gemiddelde") +
+      " · auto zegt " + formatNumber(live.range, 0) + " km"
     : "bereik volgens auto · voorspelling volgt na " + (model.needed || 5) + " ritdagen";
 
   el("carSoc").textContent = live.soc === null || live.soc === undefined ? "--" : formatNumber(live.soc, 0) + " %";
@@ -10216,18 +10319,78 @@ function renderCar(data) {
   }
   el("carSession").innerHTML = sessionHtml;
 
-  el("carModelBadge").textContent = model.ready
-    ? (model.n + " dagen · R² " + formatNumber(model.r2, 2))
-    : ((model.n || 0) + "/" + (model.needed || 5) + " dagen");
+  el("carModelBadge").textContent = !model.ready
+    ? ((model.n || 0) + "/" + (model.needed || 5) + " dagen")
+    : model.trusted
+      ? (model.n + " dagen · R² " + formatNumber(model.r2, 2))
+      : (model.n + " dagen · gemiddelde");
 
-  el("carModelNote").textContent = model.ready
-    ? (model.slope < 0
-        ? "Per graad kouder ca. " + formatNumber(-model.slope, 2) + " kWh/100 km meer"
-        : "Nog geen duidelijk temperatuureffect") +
-      " · bij " + formatTemperature(prediction.temperature) + " verwacht " + formatNumber(prediction.kwhPer100, 1) + " kWh/100 km"
-    : "Het model leert van ritdagen met minstens 10 km. Elke stip is één dag.";
+  el("carModelNote").textContent = !model.ready
+    ? "Het model leert van ritdagen met minstens 10 km. Elke stip is één dag."
+    : model.trusted
+      ? (model.slope < 0
+          ? "Per graad kouder ca. " + formatNumber(-model.slope, 2) + " kWh/100 km meer"
+          : "Geen duidelijk temperatuureffect") +
+        " · bij " + formatTemperature(prediction.temperature) + " verwacht " + formatNumber(prediction.kwhPer100, 1) + " kWh/100 km"
+      : "Gemiddeld " + formatNumber(model.meanConsumption, 1) + " kWh/100 km (stippellijn). De temperatuurtrend volgt na ca. 10 ritdagen bij uiteenlopende temperaturen.";
 
   renderCarChart(model);
+}
+
+function renderWeatherChart(data) {
+  var node = el("weatherChart");
+  if (!node) return;
+  var hours = ((data.weather || {}).hours24 || []).filter(function(h) {
+    return h && h.temperature !== null && h.temperature !== undefined;
+  });
+  if (hours.length < 2) {
+    node.innerHTML = '<div class="trend-empty">Geen uurverwachting beschikbaar.</div>';
+    return;
+  }
+
+  var W = Math.max(260, Math.round(node.clientWidth || 600));
+  var H = Math.max(100, Math.round(node.clientHeight || 120));
+  var L = 28, R = 30, T = 10, B = 18;
+  var temps = hours.map(function(h) { return Number(h.temperature); });
+  var yMin = Math.floor(Math.min.apply(null, temps) - 1);
+  var yMax = Math.ceil(Math.max.apply(null, temps) + 1);
+  var n = hours.length;
+  function x(i) { return L + i / (n - 1) * (W - L - R); }
+  function y(v) { return T + (1 - (v - yMin) / Math.max(1, yMax - yMin)) * (H - T - B); }
+  function yRain(p) { return H - B - (p / 100) * (H - T - B); }
+
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Weer komende 24 uur">';
+  [yMin, Math.round((yMin + yMax) / 2), yMax].forEach(function(v) {
+    svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,.06)"/>' +
+      '<text x="' + (L - 5) + '" y="' + (y(v) + 3) + '" fill="#8a97a8" font-size="9" text-anchor="end">' + v + '°</text>';
+  });
+  svg += '<text x="' + (W - R + 5) + '" y="' + (T + 8) + '" fill="#93c5fd" font-size="9">100%</text>' +
+    '<text x="' + (W - R + 5) + '" y="' + (H - B) + '" fill="#93c5fd" font-size="9">0%</text>';
+
+  var barW = Math.max(3, (W - L - R) / n * 0.6);
+  hours.forEach(function(h, i) {
+    var p = Number(h.precipitationProbability) || 0;
+    if (p > 0) {
+      svg += '<rect x="' + (x(i) - barW / 2).toFixed(1) + '" y="' + yRain(p).toFixed(1) + '" width="' + barW.toFixed(1) +
+        '" height="' + (H - B - yRain(p)).toFixed(1) + '" rx="2" fill="rgba(96,165,250,' + (0.18 + p / 250).toFixed(2) + ')"/>';
+    }
+  });
+
+  var line = "";
+  hours.forEach(function(h, i) { line += (i ? "L" : "M") + x(i).toFixed(1) + "," + y(Number(h.temperature)).toFixed(1); });
+  svg += '<path d="' + line + '" fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>';
+
+  var step = n > 16 ? 3 : 2;
+  hours.forEach(function(h, i) {
+    if (i % step !== 0) return;
+    svg += '<text x="' + x(i).toFixed(1) + '" y="' + (H - 5) + '" fill="#8a97a8" font-size="9" text-anchor="middle">' +
+      escapeHtml(shortTime(h.time)) + '</text>';
+    svg += '<text x="' + x(i).toFixed(1) + '" y="' + (y(Number(h.temperature)) - 6).toFixed(1) + '" fill="#fde68a" font-size="9" text-anchor="middle">' +
+      formatNumber(h.temperature, 0) + '°</text>';
+  });
+
+  svg += '</svg>';
+  node.innerHTML = svg;
 }
 
 function renderClimateTrend(data) {
@@ -10248,7 +10411,9 @@ function renderClimateTrend(data) {
   var hours = (history[history.length - 1].time - history[0].time) / 3600000;
   el("trendChartRange").textContent = hours >= 1.5 ? "laatste " + Math.round(hours) + " uur" : "laatste " + Math.round(hours * 60) + " min";
 
-  var W = 300, H = 110, L = 26, R = 8, T = 8, B = 18;
+  var W = Math.max(240, Math.round(node.clientWidth || 300));
+  var H = Math.max(110, Math.round(node.clientHeight || 110));
+  var L = 30, R = 8, T = 8, B = 18;
   var temps = history.map(function(p) { return Number(p.temperature); });
   var comfort = Number(climate.comfortTarget);
   var extra = Number.isFinite(comfort) ? [comfort] : [];
@@ -10259,7 +10424,7 @@ function renderClimateTrend(data) {
   function x(t) { return L + (t - t0) / Math.max(1, t1 - t0) * (W - L - R); }
   function y(v) { return T + (1 - (v - yMin) / Math.max(0.1, yMax - yMin)) * (H - T - B); }
 
-  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Temperatuurverloop woonkamer">';
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Temperatuurverloop woonkamer">';
   [yMin, (yMin + yMax) / 2, yMax].forEach(function(v) {
     svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,.06)"/>' +
       '<text x="' + (L - 4) + '" y="' + (y(v) + 3) + '" fill="#687587" font-size="9" text-anchor="end">' + formatNumber(v, 1) + '</text>';
@@ -10317,9 +10482,11 @@ function renderDashboard(data) {
 
   renderClimate(data);
 
+  renderWeather(data);
+
   renderClimateTrend(data);
 
-  renderWeather(data);
+  renderWeatherChart(data);
 
   renderHome(data);
 
@@ -10584,7 +10751,6 @@ if (actionsMenuButton && quickActionsMenu) {
   });
 
   document.addEventListener("click", function(event) {
-    if (window.innerWidth > 760) return;
     if (!quickActionsMenu.classList.contains("menu-open")) return;
     if (quickActionsMenu.contains(event.target) || actionsMenuButton.contains(event.target)) return;
     quickActionsMenu.classList.remove("menu-open");
@@ -10592,12 +10758,11 @@ if (actionsMenuButton && quickActionsMenu) {
     actionsMenuButton.textContent = "☰";
   });
 
-  window.addEventListener("resize", function() {
-    if (window.innerWidth > 760) {
-      quickActionsMenu.classList.remove("menu-open");
-      actionsMenuButton.setAttribute("aria-expanded", "false");
-      actionsMenuButton.textContent = "☰";
-    }
+  document.addEventListener("keydown", function(event) {
+    if (event.key !== "Escape" || !quickActionsMenu.classList.contains("menu-open")) return;
+    quickActionsMenu.classList.remove("menu-open");
+    actionsMenuButton.setAttribute("aria-expanded", "false");
+    actionsMenuButton.textContent = "☰";
   });
 }
 
@@ -10607,6 +10772,16 @@ setInterval(
   updateClock,
   1000
 );
+
+var resizeTimer = null;
+window.addEventListener("resize", function() {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(function() {
+    if (!latestData) return;
+    renderClimateTrend(latestData);
+    renderWeatherChart(latestData);
+  }, 150);
+});
 
 refreshDashboard();
 
