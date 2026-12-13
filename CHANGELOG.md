@@ -2,6 +2,18 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.21.0 - 2026-12-13
+
+### Changed
+
+- Status-pills (Thuis, klimaatstatus, verlichting) staan in de kop naast de titel;
+  op smallere schermen eronder.
+
+### Fixed
+
+- Grafiek "Komende 24 uur" leeg direct na deploy: de weercache van vóór V2.20 had
+  geen uurdata. Cachesleutel naar `open_meteo_hoorn_1625rc_v2`.
+
 ## Home Control Center - 2.20.0 - 2026-12-13
 
 ### Changed

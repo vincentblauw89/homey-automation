@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.20
+// Cloudflare Worker with Airzone integration - Dashboard V2.21
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -83,7 +83,7 @@ const DASHBOARD_CACHE_STALE_MS =
   15 * 60 * 1000;
 
 const WEATHER_CACHE_KEY =
-  "open_meteo_hoorn_1625rc_v1";
+  "open_meteo_hoorn_1625rc_v2";
 
 const WEATHER_CACHE_FRESH_MS =
   30 * 60 * 1000;
@@ -8258,6 +8258,28 @@ body::before {
   .fill-chart-body { min-height:140px; }
 }
 
+
+/* V2.21 Status-pills in de kop */
+.topbar { flex-wrap:wrap; }
+.brand { flex:0 0 auto; }
+.header-status {
+  flex:1 1 auto;
+  justify-content:flex-start;
+  align-self:center;
+  margin:0 0 0 18px;
+}
+.header-right { margin-left:auto; }
+@media (max-width:1180px) {
+  .header-status { order:3; flex-basis:100%; margin:4px 0 0; }
+}
+@media (max-width:760px) {
+  .topbar { gap:10px; }
+  .brand { flex:1 1 0; min-width:0; }
+  .header-right { gap:10px; }
+  .header-status { gap:6px; }
+  .header-status .pill { padding:6px 10px; font-size:10px; }
+}
+
 </style>
 </head>
 
@@ -8308,6 +8330,11 @@ body::before {
     </div>
 
   </div>
+
+  <section
+    id="statusStrip"
+    class="status-strip header-status"
+  ></section>
 
   <div class="header-right">
 
@@ -8638,7 +8665,6 @@ body::before {
   </article>
 </section>
 
-<div class="section-label">Overige status</div>
 
 <section id="quickActions" class="quick-actions">
   <button id="cookingAction" class="quick-action cooking" type="button">
@@ -8668,10 +8694,6 @@ body::before {
 </section>
 <div id="actionMessage" class="action-message"></div>
 
-<section
-  id="statusStrip"
-  class="status-strip"
-></section>
 
 <section
   id="warnings"
@@ -9079,7 +9101,7 @@ body::before {
   </div>
 
   <div>
-    Homey Control Center V2.20 · refresh 30 sec
+    Homey Control Center V2.21 · refresh 30 sec
   </div>
 
 </footer>
