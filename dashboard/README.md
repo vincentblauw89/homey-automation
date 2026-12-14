@@ -79,6 +79,6 @@ prijzen ~30, afval 2), onder de gratis 1.000.
 
 ## Endpoints
 
-`/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,
+`/` (door naar `/dashboard`, of `/auth/login` als Homey niet gekoppeld is), `/status`, `/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,
 `/api/homeys`, `/api/session`, `/api/car`, `/api/car/debug`, `/api/action/*`, `/auth/login`, `/auth/callback`,
 `/auth/status`, `/auth/logout`, `/cache/clear`.

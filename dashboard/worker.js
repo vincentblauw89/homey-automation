@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.22
+// Cloudflare Worker with Airzone integration - Dashboard V2.23
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -10,7 +10,8 @@
 // - HOMEY_KV
 //
 // Routes:
-// - /
+// - /            (-> /dashboard, of /auth/login als Homey niet gekoppeld is)
+// - /status
 // - /dashboard
 // - /api/dashboard
 // - /api/devices
@@ -6934,17 +6935,9 @@ async function handleCallback(
       DASHBOARD_CACHE_KEY
     );
 
-    return textResponse(
-      `SUCCESS
-
-Homey OAuth connected.
-
-Tokens stored in HOMEY_KV:
-YES
-
-Open:
-/dashboard`,
-      200,
+    // Na inloggen meteen door naar het dashboard.
+    return redirectResponse(
+      "/dashboard",
       {
         "Set-Cookie":
           "homey_oauth_state=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"
@@ -10258,7 +10251,7 @@ body::before {
   </div>
 
   <div>
-    Homey Control Center V2.22 · refresh 30 sec
+    Homey Control Center V2.23 · refresh 30 sec
   </div>
 
 </footer>
@@ -12255,6 +12248,37 @@ function handleDashboardPage() {
 }
 
 
+async function handleRoot(env) {
+
+  const tokens =
+    await loadOAuthTokens(env);
+
+  return redirectResponse(
+    tokens?.access_token
+      ? "/dashboard"
+      : "/auth/login"
+  );
+}
+
+
+// 302 (geen 301): de bestemming hangt af van de inlogstatus,
+// dus browsers mogen hem niet onthouden.
+function redirectResponse(location, extraHeaders = {}) {
+
+  return new Response(
+    null,
+    {
+      status: 302,
+      headers: {
+        Location: location,
+        "Cache-Control": "no-store",
+        ...extraHeaders
+      }
+    }
+  );
+}
+
+
 async function handleHome(env) {
 
   const tokens =
@@ -12480,8 +12504,20 @@ export default {
       );
     }
 
+    // Hoofdadres: ingelogd bij Homey -> direct naar het dashboard,
+    // anders eerst inloggen. Cloudflare Access staat hiervoor.
     if (
       url.pathname === "/"
+    ) {
+
+      return await handleRoot(
+        env
+      );
+    }
+
+    // Het oude overzicht (OAuth-status en endpoints).
+    if (
+      url.pathname === "/status"
     ) {
 
       return await handleHome(
