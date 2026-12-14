@@ -1,6 +1,6 @@
 /*
  * EUROM CONVECTOREN - WERKKAMER BOVEN EN BENEDEN
- * V1.3.1 - TIJDPROPORTIONELE PI-REGELING OP EXTERNE SENSOR (SONOFF SNZB-02P)
+ * V1.4.0 - TIJDPROPORTIONELE PI-REGELING OP EXTERNE SENSOR (SONOFF SNZB-02P)
  *        MET FAILSAFE OM 17:00 EN 21:00, OCHTENDVERWARMING BOVEN EN
  *        INFRAROOD-BOOSTER BENEDEN
  *
@@ -47,6 +47,15 @@
  *   Zet je het paneel tijdens een booster zelf uit, dan blijft het uit tot
  *   de convector weer uit gaat.
  * - Failsafe 17:00/21:00 zet ook het paneel uit.
+ *
+ * V1.4.0 FIX - SENSOR NIET MEER ONTERECHT "WEG"
+ * - Homey werkt lastUpdated alleen bij als een waarde verandert. Bij een
+ *   stabiele temperatuur leek de Sonoff daardoor na 45 min weggevallen.
+ *   Nu telt de meest recente update van temperatuur, luchtvochtigheid of
+ *   batterij, en pas na 3 uur zonder enige update is de sensor "weg".
+ * - Ochtendverwarming gaat bij een verouderde sensor niet meer verloren:
+ *   met een plausibele laatste waarde wordt die gebruikt, zonder waarde
+ *   gaat de convector aan op zijn eigen thermostaat (comfortdoel).
  *
  * V1.3.1 FIX - "UIT IS UIT"
  * - Het script schrijft nooit meer een setpoint naar een convector die UIT staat.
@@ -99,7 +108,7 @@ const ROOMS = [
 ];
 
 const CFG = {
-  version: "1.3.1",
+  version: "1.4.0",
   dryRun: false,
   timeZone: "Europe/Amsterdam",
   stateKeyPrefix: "eurom-werkkamer-",   // HomeyScript global storage
@@ -135,7 +144,8 @@ const CFG = {
   },
 
   sensor: {
-    staleMinutes: 45,
+    staleMinutes: 180,          // pas "weg" als temperatuur, vocht én batterij zo lang niets meldden
+    heartbeatCapabilities: ["measure_temperature", "measure_humidity", "measure_battery", "alarm_battery"],
     minimumPlausible: 3,
     maximumPlausible: 40
   },
@@ -287,10 +297,21 @@ function saveState(room, state) {
  * 4. SENSOR EN TREND
  * ========================================================= */
 
+function sensorLastSeen(sensor) {
+  /* Homey zet lastUpdated alleen bij een gewijzigde waarde; neem daarom de
+     meest recente update van alle meetwaarden als teken van leven. */
+  let latest = NaN;
+  for (const id of CFG.sensor.heartbeatCapabilities) {
+    const raw = sensor?.capabilitiesObj?.[id]?.lastUpdated;
+    const time = raw ? new Date(raw).getTime() : NaN;
+    if (Number.isFinite(time) && !(time <= latest)) latest = time;
+  }
+  return latest;
+}
+
 function readSensor(sensor) {
   const t = Number(value(sensor, "measure_temperature"));
-  const updatedRaw = sensor?.capabilitiesObj?.measure_temperature?.lastUpdated;
-  const updated = updatedRaw ? new Date(updatedRaw).getTime() : NaN;
+  const updated = sensorLastSeen(sensor);
   const ageMinutes = Number.isFinite(updated) ? (now() - updated) / 60000 : null;
   if (!Number.isFinite(t) || t < CFG.sensor.minimumPlausible || t > CFG.sensor.maximumPlausible) {
     return { valid: false, temperature: null, ageMinutes, reason: `ongeldige waarde ${t}` };
@@ -451,15 +472,22 @@ async function handleMorning(room, heater, sensor, state) {
     const reading = readSensor(sensor);
     if (heaterOn) {
       log(`${room.label} | OCHTEND ${m.check} | convector staat al aan; niets doen`);
-    } else if (!reading.valid) {
-      log(`${room.label} | OCHTEND ${m.check} | sensor ${reading.reason}; niet aanzetten`);
-      await timeline(room.label, `⚠️ ochtendcontrole ${m.check}: sensor ${reading.reason}; convector niet aangezet`);
+    } else if (!reading.valid && reading.temperature === null) {
+      /* Geen bruikbare waarde: liever warm sporten dan koud. De convector
+         regelt dan zelf (fallback) op het comfortdoel. */
+      log(`${room.label} | OCHTEND ${m.check} | sensor ${reading.reason}; convector aan op eigen thermostaat`);
+      await setCapability(heater, "onoff", true);
+      heaterOn = true;
+      morning.active = true;
+      await timeline(room.label, `🌅 ochtendverwarming zonder sensor (${reading.reason}); convector regelt zelf, aan tot ${m.end}`);
+    } else if (!reading.valid && reading.temperature >= m.belowTemperature) {
+      log(`${room.label} | OCHTEND ${m.check} | sensor ${reading.reason}, laatste waarde ${fmt(reading.temperature)} °C ≥ ${m.belowTemperature} °C; niet nodig`);
     } else if (reading.temperature < m.belowTemperature) {
       log(`${room.label} | OCHTEND ${m.check} | kamer ${fmt(reading.temperature)} °C < ${m.belowTemperature} °C → convector aan, doel ${m.comfort} °C tot ${m.end}`);
       await setCapability(heater, "onoff", true);
       heaterOn = true;
       morning.active = true;
-      await timeline(room.label, `🌅 ochtendverwarming: ${fmt(reading.temperature)} °C; aan tot ${m.end}, doel ${m.comfort} °C`);
+      await timeline(room.label, `🌅 ochtendverwarming: ${fmt(reading.temperature)} °C${reading.valid ? "" : ` (laatste waarde, ${reading.reason})`}; aan tot ${m.end}, doel ${m.comfort} °C`);
     } else {
       log(`${room.label} | OCHTEND ${m.check} | kamer ${fmt(reading.temperature)} °C ≥ ${m.belowTemperature} °C; niet nodig`);
     }
