@@ -10,10 +10,9 @@
   "name": "homey-api",
   "main": "worker.js",
 
-  // TODO: neem de datum over uit Cloudflare (Workers -> homey-api -> Settings -> Runtime).
   "compatibility_date": "2026-12-01",
 
-  "workers_dev": true,
+  "workers_dev": false,
 
   // Eigen adres (vincentblauw.nl staat al op Cloudflare).
   "routes": [
@@ -29,7 +28,7 @@
     {
       "binding": "HOMEY_KV",
       // TODO: ID uit Cloudflare (Storage & Databases -> KV -> namespace van homey-api).
-      "id": "VUL_HIER_HET_KV_NAMESPACE_ID_IN"
+      "id": "895a3fc3bc774884afdb13b717f91d92"
     }
   ]
 }
