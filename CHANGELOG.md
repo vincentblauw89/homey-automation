@@ -2,6 +2,17 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.23.0 - 2026-12-14
+
+### Changed
+
+- `https://home.vincentblauw.nl/` stuurt direct door naar `/dashboard` als Homey
+  gekoppeld is, anders naar `/auth/login` (302, niet gecachet). Cloudflare Access
+  blijft daarvoor de eerste inlogstap.
+- Na inloggen bij Homey (`/auth/callback`) meteen door naar het dashboard in plaats
+  van een tekstpagina.
+- Het oude overzicht (OAuth-status en endpoints) staat nu op `/status`.
+
 ## Home Control Center - 2.22.0 - 2026-12-13
 
 ### Added
