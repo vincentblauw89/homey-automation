@@ -4,6 +4,7 @@
 // Geheimen staan NIET in dit bestand. Zet ze eenmalig met:
 //   npx wrangler secret put HOMEY_CLIENT_ID
 //   npx wrangler secret put HOMEY_CLIENT_SECRET
+//   npx wrangler secret put TOMTOM_API_KEY   (optioneel, voor reistijd)
 {
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "homey-api",

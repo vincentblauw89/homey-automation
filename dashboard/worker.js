@@ -1,6 +1,6 @@
 // ============================================================
 // HOMEY CONTROL CENTER
-// Cloudflare Worker with Airzone integration - Dashboard V2.21
+// Cloudflare Worker with Airzone integration - Dashboard V2.22
 // Adres: https://home.vincentblauw.nl/dashboard
 // Cron Trigger: */15 * * * * (auto-verbruik)
 //
@@ -4518,6 +4518,988 @@ async function handleCarDebug(env, url) {
 
 
 // ============================================================
+// 13C. ENERGIE, SLIM LADEN EN EXTRA INFORMATIE (V2.22)
+// ============================================================
+
+const ENERGY = {
+  trackerKey:
+    "energy_tracker_v1",
+
+  pricesKey:
+    "energy_prices_v1",
+
+  // Energiebelasting 2026 incl. btw (eerste schijf).
+  taxKwh:
+    0.11085,
+
+  taxM3:
+    0.7268,
+
+  // Inkoopvergoeding Zonneplan incl. btw (stand augustus 2026).
+  supplierMarkupKwh:
+    0.0199,
+
+  supplierMarkupM3:
+    0.08,
+
+  pricesFreshMs:
+    60 * 60 * 1000,
+
+  keepDays:
+    400,
+
+  // Laadvermogen Peblar (3 fasen, 16 A) en laadrendement.
+  chargerKw:
+    11,
+
+  chargeEfficiency:
+    0.92,
+
+  // Slim laden: auto moet uiterlijk dan klaar zijn.
+  readyHour:
+    7,
+
+  smartChargeKey:
+    "smart_charge_v1",
+
+  lowBatteryPercent:
+    20
+};
+
+const HOME_LOCATION = {
+  query: "1625RC 19",
+  latitude: 52.6425,
+  longitude: 5.0597
+};
+
+const TRAVEL_DESTINATIONS = [
+  { label: "Werk", query: "Bijlmerdreef 24, Amsterdam" }
+];
+
+const WASTE = {
+  baseUrl: "https://inzamelkalender.hvcgroep.nl",
+  postcode: "1625RC",
+  houseNumber: "19",
+  cacheKey: "waste_hvc_v1",
+  freshMs: 12 * 60 * 60 * 1000
+};
+
+// Isolate-geheugen: overleeft een paar minuten tussen verzoeken, kost geen KV-schrijfacties.
+const MEMO = new Map();
+
+async function memo(key, ttlMs, loader) {
+
+  const hit =
+    MEMO.get(key);
+
+  if (hit && Date.now() - hit.at < ttlMs) {
+    return hit.value;
+  }
+
+  const value =
+    await loader();
+
+  MEMO.set(key, { at: Date.now(), value });
+
+  return value;
+}
+
+
+// ---- Prijzen (EnergyZero) ----
+
+function amsterdamMidnightUtc(dayOffset) {
+
+  // Middernacht Europe/Amsterdam als UTC-tijdstip.
+  const now = new Date(Date.now() + dayOffset * 86400000);
+  const key = amsterdamDateKey(now.getTime());
+  const probe = Date.parse(key + "T00:00:00Z");
+  const local = new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Amsterdam", hour: "2-digit", hour12: false }).format(new Date(probe));
+  const offsetHours = Number(local) % 24;
+  return probe - offsetHours * 3600000;
+}
+
+async function fetchEnergyZero(usageType, from, till) {
+
+  const params =
+    new URLSearchParams({
+      fromDate: new Date(from).toISOString(),
+      tillDate: new Date(till).toISOString(),
+      interval: "4",
+      usageType: String(usageType),
+      inclBtw: "true"
+    });
+
+  const response =
+    await fetch("https://api.energyzero.nl/v1/energyprices?" + params.toString(), {
+      headers: { Accept: "application/json" }
+    });
+
+  if (!response.ok) {
+    throw new Error("EnergyZero HTTP " + response.status);
+  }
+
+  const data =
+    await response.json();
+
+  return (Array.isArray(data?.Prices) ? data.Prices : [])
+    .map(item => ({ start: Date.parse(item.readingDate), spot: Number(item.price) }))
+    .filter(item => Number.isFinite(item.start) && Number.isFinite(item.spot))
+    .sort((a, b) => a.start - b.start);
+}
+
+async function loadPrices(env, force = false) {
+
+  return await memo("prices", force ? 0 : 5 * 60 * 1000, async () => {
+
+    const cached =
+      safeJsonParse(await env.HOMEY_KV.get(ENERGY.pricesKey));
+
+    const hasTomorrow =
+      cached?.electricity?.some(p => p.start >= amsterdamMidnightUtc(1));
+
+    const afterPublish =
+      new Date().getUTCHours() >= 12;
+
+    if (
+      !force &&
+      cached?.fetchedAt &&
+      Date.now() - cached.fetchedAt < ENERGY.pricesFreshMs &&
+      (hasTomorrow || !afterPublish)
+    ) {
+      return cached;
+    }
+
+    try {
+
+      const from = amsterdamMidnightUtc(0);
+      const till = amsterdamMidnightUtc(2) - 1000;
+
+      const [electricity, gas] =
+        await Promise.all([
+          fetchEnergyZero(1, from, till),
+          fetchEnergyZero(3, from, till).catch(() => [])
+        ]);
+
+      const result = {
+        fetchedAt: Date.now(),
+        electricity: electricity.map(p => ({
+          start: p.start,
+          spot: round(p.spot, 4),
+          total: round(p.spot + ENERGY.taxKwh + ENERGY.supplierMarkupKwh, 4)
+        })),
+        gas: gas.map(p => ({
+          start: p.start,
+          spot: round(p.spot, 4),
+          total: round(p.spot + ENERGY.taxM3 + ENERGY.supplierMarkupM3, 4)
+        }))
+      };
+
+      if (result.electricity.length) {
+        await env.HOMEY_KV.put(ENERGY.pricesKey, JSON.stringify(result), { expirationTtl: 3 * 86400 });
+        return result;
+      }
+
+      return cached || result;
+
+    } catch (error) {
+
+      if (cached) {
+        return { ...cached, warning: error.message };
+      }
+
+      return { electricity: [], gas: [], warning: error.message };
+    }
+  });
+}
+
+function priceAt(series, time) {
+
+  if (!Array.isArray(series) || !series.length) {
+    return null;
+  }
+
+  let match = null;
+
+  for (const item of series) {
+    if (item.start <= time) {
+      match = item;
+    } else {
+      break;
+    }
+  }
+
+  return match && time - match.start < 3 * 3600000
+    ? match.total
+    : null;
+}
+
+
+// ---- Energie-tracker (cron, elke 15 minuten) ----
+
+function isHeatingDevice(device) {
+
+  const cls =
+    String(device?.class || "").toLowerCase();
+
+  const name =
+    normalizeName(device?.name);
+
+  const hasPower =
+    Boolean(device?.capabilitiesObj?.measure_power || device?.capabilitiesObj?.meter_power);
+
+  if (!hasPower) {
+    return false;
+  }
+
+  return (
+    ["heater", "thermostat", "airconditioning", "heatpump", "fan"].includes(cls) ||
+    ["eurom", "sensibo", "mhi", "airzone", "kachel", "airco", "convector"].some(part => name.includes(part)) ||
+    name === "beneden"
+  );
+}
+
+function readEnergySample(devices) {
+
+  const meter =
+    devices.find(device => device.capabilitiesObj?.["meter_power.daily"] && device.capabilitiesObj?.["measure_power.l1"]) || null;
+
+  const charger =
+    findDeviceByNamePart(devices, CAR.chargerNames);
+
+  const heaters =
+    devices
+      .filter(isHeatingDevice)
+      .filter(device => device.id !== charger?.id)
+      .map(device => ({
+        id: device.id,
+        name: device.name,
+        zone: device.zone || null,
+        meter: isFiniteNumber(getCapability(device, "meter_power")) ? Number(getCapability(device, "meter_power")) : null,
+        power: isFiniteNumber(getCapability(device, "measure_power")) ? Number(getCapability(device, "measure_power")) : null
+      }));
+
+  return {
+    t: Date.now(),
+    elecDaily: isFiniteNumber(getCapability(meter, "meter_power.daily")) ? Number(getCapability(meter, "meter_power.daily")) : null,
+    gasDaily: isFiniteNumber(getCapability(meter, "meter_gas.daily")) ? Number(getCapability(meter, "meter_gas.daily")) : null,
+    carMeter: readNumber(charger, CHARGER_CAPS.meter),
+    heaters
+  };
+}
+
+function dailyDelta(cur, prev, prevT, curT) {
+
+  if (!finite(cur) || !finite(prev)) {
+    return 0;
+  }
+
+  // Dagteller springt rond middernacht terug naar 0.
+  if (amsterdamDateKey(prevT) !== amsterdamDateKey(curT) || cur < prev) {
+    return Math.max(0, cur);
+  }
+
+  return Math.max(0, cur - prev);
+}
+
+function applyEnergySample(tracker, sample, prices) {
+
+  const prev =
+    tracker.last;
+
+  const key =
+    amsterdamDateKey(sample.t);
+
+  if (!tracker.days[key]) {
+    tracker.days[key] = { elecKwh: 0, elecCost: 0, gasM3: 0, gasCost: 0, carKwh: 0, carCost: 0, heat: {} };
+  }
+
+  const day =
+    tracker.days[key];
+
+  if (prev && sample.t - prev.t < 6 * 3600000) {
+
+    const priceE = priceAt(prices.electricity, prev.t + (sample.t - prev.t) / 2);
+    const priceG = priceAt(prices.gas, prev.t + (sample.t - prev.t) / 2);
+
+    const elec = dailyDelta(sample.elecDaily, prev.elecDaily, prev.t, sample.t);
+    const gas = dailyDelta(sample.gasDaily, prev.gasDaily, prev.t, sample.t);
+
+    let car =
+      finite(sample.carMeter) && finite(prev.carMeter) ? sample.carMeter - prev.carMeter : 0;
+
+    if (car < 0 || car > 100) {
+      car = 0;
+    }
+
+    day.elecKwh += elec;
+    day.gasM3 += gas;
+    day.carKwh += car;
+
+    if (priceE !== null) {
+      day.elecCost += elec * priceE;
+      day.carCost += car * priceE;
+    }
+
+    if (priceG !== null) {
+      day.gasCost += gas * priceG;
+    }
+
+    const hours =
+      (sample.t - prev.t) / 3600000;
+
+    for (const heater of sample.heaters) {
+
+      const before =
+        (prev.heaters || []).find(item => item.id === heater.id);
+
+      let kwh = 0;
+
+      if (finite(heater.meter) && finite(before?.meter) && heater.meter >= before.meter) {
+        kwh = heater.meter - before.meter;
+      } else if (finite(heater.power) && finite(before?.power)) {
+        // Gemiddeld vermogen x tijd (benadering).
+        kwh = (heater.power + before.power) / 2 / 1000 * hours;
+      }
+
+      if (kwh <= 0 || kwh > 20) {
+        continue;
+      }
+
+      const entry =
+        day.heat[heater.id] || (day.heat[heater.id] = { name: heater.name, zone: heater.zone, kwh: 0, cost: 0 });
+
+      entry.kwh += kwh;
+      entry.cost += priceE !== null ? kwh * priceE : 0;
+      entry.name = heater.name;
+      entry.zone = heater.zone;
+    }
+  }
+
+  tracker.last = sample;
+
+  const keys =
+    Object.keys(tracker.days).sort();
+
+  for (const old of keys.slice(0, Math.max(0, keys.length - ENERGY.keepDays))) {
+    delete tracker.days[old];
+  }
+
+  return tracker;
+}
+
+async function runEnergyTracker(env, devices) {
+
+  const prices =
+    await loadPrices(env);
+
+  const tracker =
+    safeJsonParse(await env.HOMEY_KV.get(ENERGY.trackerKey)) || { version: 1, days: {}, last: null };
+
+  applyEnergySample(tracker, readEnergySample(devices), prices);
+
+  await env.HOMEY_KV.put(ENERGY.trackerKey, JSON.stringify(tracker));
+
+  return tracker;
+}
+
+
+// ---- Slim laden ----
+
+function findCheapestWindow(prices, hoursNeeded, from, until) {
+
+  const slots =
+    (prices.electricity || []).filter(p => p.start + 3600000 > from && p.start < until);
+
+  if (!slots.length || hoursNeeded <= 0) {
+    return null;
+  }
+
+  const n =
+    Math.min(Math.max(1, Math.ceil(hoursNeeded)), slots.length);
+
+  let best = null;
+
+  for (let i = 0; i + n <= slots.length; i += 1) {
+
+    const window =
+      slots.slice(i, i + n);
+
+    // Alleen aaneengesloten uren.
+    if (window[window.length - 1].start - window[0].start !== (n - 1) * 3600000) {
+      continue;
+    }
+
+    const avg =
+      window.reduce((sum, p) => sum + p.total, 0) / n;
+
+    if (!best || avg < best.avg) {
+      best = { start: Math.max(window[0].start, from), end: window[0].start + n * 3600000, avg };
+    }
+  }
+
+  return best;
+}
+
+function buildSmartChargeAdvice(prices, carSample, plan) {
+
+  const target =
+    finite(carSample.target) ? carSample.target : 80;
+
+  const soc =
+    finite(carSample.soc) ? carSample.soc : null;
+
+  const now =
+    Date.now();
+
+  // Uiterlijk 07:00 de eerstvolgende ochtend.
+  let deadline =
+    amsterdamMidnightUtc(0) + ENERGY.readyHour * 3600000;
+
+  if (deadline <= now + 3600000) {
+    deadline = amsterdamMidnightUtc(1) + ENERGY.readyHour * 3600000;
+  }
+
+  if (soc === null) {
+    return { available: false, reason: "Accuniveau onbekend." };
+  }
+
+  const needKwh =
+    Math.max(0, (target - soc) / 100 * CAR.usableCapacityKwh / ENERGY.chargeEfficiency);
+
+  const hours =
+    needKwh / ENERGY.chargerKw;
+
+  const nowPrice =
+    priceAt(prices.electricity, now);
+
+  const window =
+    needKwh > 0.5 ? findCheapestWindow(prices, hours, now, deadline) : null;
+
+  return {
+    available: true,
+    target,
+    soc,
+    needKwh: round(needKwh, 1),
+    hours: round(hours, 1),
+    deadline,
+    window: window
+      ? {
+          start: window.start,
+          end: window.end,
+          avgPrice: round(window.avg, 3),
+          cost: round(window.avg * needKwh, 2),
+          costNow: nowPrice !== null ? round(nowPrice * needKwh, 2) : null
+        }
+      : null,
+    plan: plan || null
+  };
+}
+
+async function loadSmartChargePlan(env) {
+  return safeJsonParse(await env.HOMEY_KV.get(ENERGY.smartChargeKey));
+}
+
+function chargerControlCapability(charger) {
+
+  const caps =
+    charger?.capabilitiesObj || {};
+
+  for (const id of ["evcharger_charging", "charging", "onoff"]) {
+    if (caps[id] && caps[id].setable !== false) {
+      return id;
+    }
+  }
+
+  return null;
+}
+
+async function handleSmartChargeAction(env, request) {
+
+  try {
+
+    const body =
+      await request.json().catch(() => ({}));
+
+    if (body?.enable === false) {
+
+      const existing =
+        await loadSmartChargePlan(env);
+
+      await env.HOMEY_KV.delete(ENERGY.smartChargeKey);
+
+      // Gepauzeerd voor het plan? Dan de laadpaal weer vrijgeven.
+      if (existing && !existing.started) {
+        const devices = objectValues((await getManagerData(env, PATH_DEVICES)).data);
+        const charger = findDeviceByNamePart(devices, CAR.chargerNames);
+        if (charger && existing.capability) {
+          await setDeviceCapability(env, charger.id, existing.capability, true);
+        }
+      }
+
+      await clearDashboardCache(env);
+      return jsonResponse({ success: true, action: "smart-charge", enabled: false });
+    }
+
+    const [deviceResult, prices] =
+      await Promise.all([getManagerData(env, PATH_DEVICES), loadPrices(env)]);
+
+    const devices =
+      objectValues(deviceResult.data);
+
+    const charger =
+      findDeviceByNamePart(devices, CAR.chargerNames);
+
+    const capability =
+      chargerControlCapability(charger);
+
+    if (!capability) {
+      return jsonResponse({ success: false, error: "De Peblar kan via Homey niet gestart/gestopt worden (geen evcharger_charging)." }, 422);
+    }
+
+    const sample =
+      readCarSample(devices, null);
+
+    const advice =
+      buildSmartChargeAdvice(prices, sample, null);
+
+    if (!advice.window) {
+      return jsonResponse({ success: false, error: "Geen laadvenster nodig of geen prijzen beschikbaar." }, 422);
+    }
+
+    const plan = {
+      createdAt: Date.now(),
+      start: advice.window.start,
+      end: advice.window.end,
+      deadline: advice.deadline,
+      target: advice.target,
+      capability,
+      started: false
+    };
+
+    // Nu niet laden tot het goedkope venster begint.
+    if (Date.now() < plan.start && getCapability(charger, capability) === true) {
+      await setDeviceCapability(env, charger.id, capability, false);
+    }
+
+    await env.HOMEY_KV.put(ENERGY.smartChargeKey, JSON.stringify(plan), { expirationTtl: 2 * 86400 });
+    await clearDashboardCache(env);
+
+    return jsonResponse({ success: true, action: "smart-charge", enabled: true, plan });
+
+  } catch (error) {
+
+    return jsonResponse({ success: false, error: error.message }, 500);
+  }
+}
+
+async function runSmartCharge(env, devices) {
+
+  const plan =
+    await loadSmartChargePlan(env);
+
+  if (!plan) {
+    return null;
+  }
+
+  const charger =
+    findDeviceByNamePart(devices, CAR.chargerNames);
+
+  const sample =
+    readCarSample(devices, null);
+
+  const now =
+    Date.now();
+
+  const reached =
+    finite(sample.soc) && sample.soc >= plan.target;
+
+  if (now >= plan.deadline || reached || !charger) {
+    await env.HOMEY_KV.delete(ENERGY.smartChargeKey);
+    return { done: true, reached };
+  }
+
+  if (!plan.started && now >= plan.start - 5 * 60000) {
+    await setDeviceCapability(env, charger.id, plan.capability, true);
+    plan.started = true;
+    await env.HOMEY_KV.put(ENERGY.smartChargeKey, JSON.stringify(plan), { expirationTtl: 2 * 86400 });
+    return { started: true };
+  }
+
+  return { waiting: true };
+}
+
+
+// ---- Batterijen, offline en tijdlijn ----
+
+function buildAttention(devices, excludeIds) {
+
+  const battery =
+    devices
+      .filter(device => !excludeIds.includes(device.id))
+      .map(device => {
+        const level = getCapability(device, "measure_battery");
+        const alarm = getCapability(device, "alarm_battery") === true;
+        return { id: device.id, name: device.name, level: isFiniteNumber(level) ? Number(level) : null, alarm };
+      })
+      .filter(item => item.alarm || (item.level !== null && item.level <= ENERGY.lowBatteryPercent))
+      .sort((a, b) => (a.level ?? -1) - (b.level ?? -1))
+      .slice(0, 10);
+
+  const offline =
+    devices
+      .filter(device => device.available === false && !excludeIds.includes(device.id))
+      .map(device => ({ id: device.id, name: device.name, reason: device.unavailableMessage || null }))
+      .slice(0, 10);
+
+  return { battery, offline };
+}
+
+async function loadTimeline(env) {
+
+  return await memo("timeline", 60 * 1000, async () => {
+
+    try {
+
+      const { response } =
+        await homeyProFetch(env, "/api/manager/notifications/notification");
+
+      if (!response.ok) {
+        await response.text();
+        return { available: false, error: "HTTP " + response.status };
+      }
+
+      const items =
+        objectValues(await parseJsonResponse(response))
+          .map(item => ({
+            time: Date.parse(item.dateCreated || item.date || 0),
+            text: String(item.excerpt || item.title || "").replace(/\*\*/g, "").slice(0, 160)
+          }))
+          .filter(item => item.text && Number.isFinite(item.time))
+          .sort((a, b) => b.time - a.time)
+          .slice(0, 12);
+
+      return { available: true, items };
+
+    } catch (error) {
+      return { available: false, error: error.message };
+    }
+  });
+}
+
+
+// ---- Buienradar (komende 2 uur) ----
+
+async function loadRain() {
+
+  return await memo("rain", 5 * 60 * 1000, async () => {
+
+    try {
+
+      const response =
+        await fetch(
+          "https://gadgets.buienradar.nl/data/raintext/?lat=" + HOME_LOCATION.latitude.toFixed(2) + "&lon=" + HOME_LOCATION.longitude.toFixed(2),
+          { headers: { "User-Agent": "home-control-center (persoonlijk gebruik)" } }
+        );
+
+      if (!response.ok) {
+        throw new Error("Buienradar HTTP " + response.status);
+      }
+
+      const points =
+        (await response.text())
+          .trim()
+          .split(/\r?\n/)
+          .map(line => line.split("|"))
+          .filter(parts => parts.length === 2)
+          .map(([value, time]) => {
+            const level = Number(value);
+            // Buienradar: mm/u = 10^((waarde - 109) / 32)
+            const mm = level > 0 ? Math.pow(10, (level - 109) / 32) : 0;
+            return { time: time.trim(), mm: round(mm, 2) };
+          });
+
+      const firstRain =
+        points.find(point => point.mm >= 0.1) || null;
+
+      return {
+        available: points.length > 0,
+        points,
+        firstRain,
+        maxMm: points.length ? Math.max(...points.map(point => point.mm)) : 0
+      };
+
+    } catch (error) {
+      return { available: false, error: error.message, points: [] };
+    }
+  });
+}
+
+
+// ---- Afvalkalender (HVC) ----
+
+async function loadWaste(env) {
+
+  return await memo("waste", 60 * 60 * 1000, async () => {
+
+    const cached =
+      safeJsonParse(await env.HOMEY_KV.get(WASTE.cacheKey));
+
+    if (cached?.fetchedAt && Date.now() - cached.fetchedAt < WASTE.freshMs) {
+      return cached;
+    }
+
+    try {
+
+      let bagId =
+        cached?.bagId || null;
+
+      if (!bagId) {
+        const address = await (await fetch(WASTE.baseUrl + "/rest/adressen/" + WASTE.postcode + "-" + WASTE.houseNumber)).json();
+        bagId = Array.isArray(address) && address[0] ? address[0].bagId : null;
+      }
+
+      if (!bagId) {
+        throw new Error("Adres niet gevonden bij HVC.");
+      }
+
+      const streams =
+        await (await fetch(WASTE.baseUrl + "/rest/adressen/" + bagId + "/afvalstromen")).json();
+
+      const items =
+        (Array.isArray(streams) ? streams : [])
+          .filter(item => item && item.ophaaldatum)
+          .map(item => ({
+            type: String(item.menu_title || item.title || "Afval").trim(),
+            date: item.ophaaldatum
+          }))
+          .sort((a, b) => a.date.localeCompare(b.date));
+
+      const result = { fetchedAt: Date.now(), bagId, items };
+
+      await env.HOMEY_KV.put(WASTE.cacheKey, JSON.stringify(result), { expirationTtl: 7 * 86400 });
+
+      return result;
+
+    } catch (error) {
+      return cached ? { ...cached, warning: error.message } : { items: [], error: error.message };
+    }
+  });
+}
+
+
+// ---- Reistijd (TomTom, met actueel verkeer) ----
+
+async function geocodePdok(query) {
+
+  const response =
+    await fetch("https://api.pdok.nl/bzk/locatieserver/search/v3_1/free?rows=1&q=" + encodeURIComponent(query));
+
+  const data =
+    await response.json();
+
+  const point =
+    data?.response?.docs?.[0]?.centroide_ll;
+
+  const match =
+    /POINT\(([-\d.]+) ([-\d.]+)\)/.exec(point || "");
+
+  return match ? { latitude: Number(match[2]), longitude: Number(match[1]) } : null;
+}
+
+async function loadTravel(env) {
+
+  if (!env.TOMTOM_API_KEY) {
+    return { available: false, reason: "Geen TOMTOM_API_KEY ingesteld." };
+  }
+
+  return await memo("travel", 5 * 60 * 1000, async () => {
+
+    const results = [];
+
+    for (const destination of TRAVEL_DESTINATIONS) {
+
+      try {
+
+        const geoKey =
+          "geo_" + destination.query;
+
+        let coords =
+          safeJsonParse(await env.HOMEY_KV.get(geoKey));
+
+        if (!coords) {
+          coords = await geocodePdok(destination.query);
+          if (coords) {
+            await env.HOMEY_KV.put(geoKey, JSON.stringify(coords));
+          }
+        }
+
+        if (!coords) {
+          throw new Error("Adres niet gevonden.");
+        }
+
+        const url =
+          "https://api.tomtom.com/routing/1/calculateRoute/" +
+          HOME_LOCATION.latitude + "," + HOME_LOCATION.longitude + ":" +
+          coords.latitude + "," + coords.longitude +
+          "/json?traffic=true&travelMode=car&routeType=fastest&key=" + encodeURIComponent(env.TOMTOM_API_KEY);
+
+        const response =
+          await fetch(url);
+
+        if (!response.ok) {
+          throw new Error("TomTom HTTP " + response.status);
+        }
+
+        const summary =
+          (await response.json())?.routes?.[0]?.summary || {};
+
+        results.push({
+          label: destination.label,
+          minutes: Math.round((summary.travelTimeInSeconds || 0) / 60),
+          delayMinutes: Math.round((summary.trafficDelayInSeconds || 0) / 60),
+          km: round((summary.lengthInMeters || 0) / 1000, 0)
+        });
+
+      } catch (error) {
+        results.push({ label: destination.label, error: error.message });
+      }
+    }
+
+    return { available: true, routes: results };
+  });
+}
+
+
+// ---- Samenvatting voor het dashboard ----
+
+function sumEnergyDays(tracker, fromKey) {
+
+  const total = { elecKwh: 0, elecCost: 0, gasM3: 0, gasCost: 0, carKwh: 0, carCost: 0 };
+
+  for (const [key, day] of Object.entries(tracker?.days || {})) {
+    if (key < fromKey) continue;
+    for (const field of Object.keys(total)) {
+      total[field] += day[field] || 0;
+    }
+  }
+
+  for (const field of Object.keys(total)) {
+    total[field] = round(total[field], 2);
+  }
+
+  return total;
+}
+
+function buildEnergyDashboard(tracker, prices, devices, zonesById, carSample, plan) {
+
+  const todayKey =
+    amsterdamDateKey(Date.now());
+
+  const monthKey =
+    todayKey.slice(0, 8) + "01";
+
+  const today =
+    sumEnergyDays(tracker, todayKey);
+
+  const month =
+    sumEnergyDays(tracker, monthKey);
+
+  const heat = {};
+
+  for (const [key, day] of Object.entries(tracker?.days || {})) {
+    if (key < monthKey) continue;
+    for (const [id, entry] of Object.entries(day.heat || {})) {
+      const device = devices.find(item => item.id === id);
+      const room = zonesById[device?.zone || entry.zone]?.name || entry.name;
+      const target = heat[room] || (heat[room] = { room, todayKwh: 0, todayCost: 0, monthKwh: 0, monthCost: 0, devices: [] });
+      if (!target.devices.includes(entry.name)) target.devices.push(entry.name);
+      target.monthKwh += entry.kwh;
+      target.monthCost += entry.cost;
+      if (key === todayKey) {
+        target.todayKwh += entry.kwh;
+        target.todayCost += entry.cost;
+      }
+    }
+  }
+
+  const heating =
+    Object.values(heat)
+      .map(item => ({
+        ...item,
+        todayKwh: round(item.todayKwh, 2),
+        todayCost: round(item.todayCost, 2),
+        monthKwh: round(item.monthKwh, 1),
+        monthCost: round(item.monthCost, 2)
+      }))
+      .sort((a, b) => b.monthCost - a.monthCost);
+
+  const now =
+    Date.now();
+
+  const from =
+    amsterdamMidnightUtc(0);
+
+  const priceSeries =
+    (prices.electricity || []).filter(p => p.start >= from).map(p => ({ start: p.start, total: p.total }));
+
+  return {
+    pricesAvailable: priceSeries.length > 0,
+    priceWarning: prices.warning || null,
+    priceNow: priceAt(prices.electricity, now),
+    gasPriceNow: priceAt(prices.gas, now),
+    prices: priceSeries,
+    today,
+    month,
+    heating,
+    trackingSince: tracker?.days ? Object.keys(tracker.days).sort()[0] || null : null,
+    smartCharge: buildSmartChargeAdvice(prices, carSample, plan),
+    markup: { kwh: ENERGY.supplierMarkupKwh, m3: ENERGY.supplierMarkupM3 }
+  };
+}
+
+
+async function runEnergyJobs(env) {
+
+  const result =
+    await getManagerData(env, PATH_DEVICES);
+
+  const devices =
+    objectValues(result.data);
+
+  await runEnergyTracker(env, devices);
+
+  return await runSmartCharge(env, devices);
+}
+
+
+async function handleEnergyDebug(env) {
+
+  try {
+
+    const result =
+      await getManagerData(env, PATH_DEVICES);
+
+    const devices =
+      objectValues(result.data);
+
+    const charger =
+      findDeviceByNamePart(devices, CAR.chargerNames);
+
+    return jsonResponse({
+      success: true,
+      sample: readEnergySample(devices),
+      chargerControl: chargerControlCapability(charger),
+      heatingDevices: devices.filter(isHeatingDevice).map(d => ({ id: d.id, name: d.name, class: d.class, zone: d.zone })),
+      prices: await loadPrices(env, true)
+    });
+
+  } catch (error) {
+    return jsonResponse({ success: false, error: error.message }, 500);
+  }
+}
+
+
+// ============================================================
 // 14. DASHBOARD DATA
 // ============================================================
 
@@ -4528,7 +5510,14 @@ async function buildDashboardData(env) {
     zoneResult,
     logicResult,
     openMeteoWeather,
-    carTracker
+    carTracker,
+    energyPrices,
+    energyTrackerRaw,
+    smartChargePlan,
+    timeline,
+    rain,
+    waste,
+    travel
   ] =
     await Promise.all([
       getManagerData(
@@ -4551,7 +5540,21 @@ async function buildDashboardData(env) {
         false
       ),
 
-      loadCarTracker(env)
+      loadCarTracker(env),
+
+      loadPrices(env).catch(error => ({ electricity: [], gas: [], warning: error.message })),
+
+      env.HOMEY_KV.get(ENERGY.trackerKey).catch(() => null),
+
+      loadSmartChargePlan(env).catch(() => null),
+
+      loadTimeline(env).catch(error => ({ available: false, error: error.message })),
+
+      loadRain().catch(error => ({ available: false, error: error.message, points: [] })),
+
+      loadWaste(env).catch(error => ({ items: [], error: error.message })),
+
+      loadTravel(env).catch(error => ({ available: false, reason: error.message }))
     ]);
 
   const devices =
@@ -4767,6 +5770,28 @@ async function buildDashboardData(env) {
         openMeteoWeather
       )
     );
+
+  const carSampleNow =
+    readCarSample(
+      devices,
+      outsideTemperature
+    );
+
+  const energyCosts =
+    buildEnergyDashboard(
+      safeJsonParse(energyTrackerRaw),
+      energyPrices,
+      devices,
+      zonesById,
+      carSampleNow,
+      smartChargePlan
+    );
+
+  const attention = {
+    // De auto telt niet mee: zijn "batterij" is de rijaccu.
+    ...buildAttention(devices, [findDeviceByNamePart(devices, CAR.deviceNames)?.id].filter(Boolean)),
+    timeline
+  };
 
   const temperatureTrend =
     getCapabilityByTitle(
@@ -5364,7 +6389,18 @@ async function buildDashboardData(env) {
 
     car,
 
+    attention,
+
+    rain,
+
+    waste,
+
+    travel,
+
     energy: {
+      costs:
+        energyCosts,
+
       currentPower:
         getCapability(
           energyMeter,
@@ -8280,6 +9316,100 @@ body::before {
   .header-status .pill { padding:6px 10px; font-size:10px; }
 }
 
+/* V2.22 Energie, aandacht, verwarming, buienradar */
+.info-grid {
+  display:grid;
+  grid-template-columns:minmax(0,2fr) minmax(300px,1fr);
+  gap:14px;
+  align-items:stretch;
+  margin-bottom:18px;
+}
+.info-grid > .card { margin:0; min-width:0; }
+.energy-wide { display:flex; flex-direction:column; padding:16px 17px; }
+.energy-top {
+  display:grid;
+  grid-template-columns:minmax(200px,0.8fr) minmax(0,1.6fr);
+  gap:14px;
+  align-items:start;
+}
+.energy-wide .energy-number { font-size:44px; }
+.energy-wide .energy-caption { margin:4px 0 8px; font-size:10px; }
+.energy-wide .phase-list { gap:6px; margin-top:6px; }
+.energy-wide .phase { font-size:11px; }
+.energy-costs { grid-template-columns:repeat(2,minmax(0,1fr)) !important; gap:6px !important; }
+.energy-costs .metric { padding:8px 9px; }
+.energy-costs .metric-label { font-size:10px; }
+.energy-costs .metric-value { font-size:14px; }
+.price-chart { min-height:150px; }
+.smart-charge {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:14px;
+  margin-top:12px;
+  padding:11px 12px;
+  border-radius:14px;
+  background:rgba(74,222,128,.07);
+  border:1px solid rgba(74,222,128,.16);
+}
+.smart-charge-title { font-size:12px; font-weight:750; color:#bbf7d0; }
+.smart-charge-info { margin-top:3px; color:var(--soft); font-size:11px; line-height:1.45; }
+.smart-charge-info strong { color:var(--text); }
+.smart-charge-button {
+  flex:0 0 auto;
+  padding:9px 14px;
+  border:1px solid rgba(74,222,128,.35);
+  border-radius:11px;
+  color:#dcfce7;
+  background:rgba(74,222,128,.16);
+  font-weight:700;
+  font-size:12px;
+  cursor:pointer;
+}
+.smart-charge-button:disabled { opacity:.6; cursor:wait; }
+.attention-card { padding:16px 17px; display:flex; flex-direction:column; }
+.attention-devices { display:grid; gap:6px; }
+.attention-item {
+  display:grid;
+  grid-template-columns:10px minmax(0,1fr) auto;
+  align-items:center;
+  gap:8px;
+  padding:8px 10px;
+  border-radius:11px;
+  background:rgba(255,255,255,.035);
+  font-size:12px;
+}
+.attention-dot { width:8px; height:8px; border-radius:50%; background:var(--orange); }
+.attention-item.offline .attention-dot { background:var(--red); }
+.attention-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.attention-value { color:var(--soft); font-weight:700; font-size:11px; }
+.attention-subtitle { margin-top:14px; }
+.timeline-list { display:grid; gap:2px; margin-top:6px; overflow:auto; max-height:320px; }
+.timeline-item {
+  display:grid;
+  grid-template-columns:62px minmax(0,1fr);
+  gap:8px;
+  padding:6px 0;
+  border-bottom:1px solid rgba(255,255,255,.05);
+  font-size:11px;
+  line-height:1.4;
+}
+.timeline-time { color:var(--faint); font-variant-numeric:tabular-nums; }
+.timeline-text { color:var(--soft); }
+.heating-rooms { display:grid; gap:10px; }
+.heating-room-head { display:flex; justify-content:space-between; font-size:12px; margin-bottom:5px; }
+.heating-room-sub { margin-top:4px; color:var(--faint); font-size:10px; }
+.rain-chart svg { display:block; width:100%; height:auto; margin-top:6px; }
+.header-status .pill span:first-child { font-size:12px; }
+@media (max-width:1100px) {
+  .info-grid { grid-template-columns:1fr; }
+}
+@media (max-width:760px) {
+  .energy-top { grid-template-columns:1fr; }
+  .smart-charge { flex-direction:column; align-items:stretch; }
+  .price-chart { min-height:170px; flex:none; }
+}
+
 </style>
 </head>
 
@@ -8560,6 +9690,7 @@ body::before {
     </div>
         <div id="weatherFacts" class="weather-facts"></div>
         <div id="rainMessage" class="rain-message">Neerslagverwachting laden</div>
+        <div id="rainChart" class="rain-chart"></div>
       </div>
       <div class="weather-forecast">
         <div class="weather-section-title">Komende uren</div>
@@ -8665,6 +9796,93 @@ body::before {
   </article>
 </section>
 
+<section class="info-grid">
+<article class="card energy-card energy-wide">
+
+    <div class="card-header">
+      <div>
+        <div class="eyebrow">Energie</div>
+        <h2 class="card-title">Verbruik en kosten</h2>
+      </div>
+      <div id="energyPriceBadge" class="badge">--</div>
+    </div>
+
+    <div class="energy-top">
+
+      <div class="energy-live">
+        <div>
+          <span id="energyNow" class="energy-number">--</span>
+          <span class="energy-unit">kW</span>
+        </div>
+        <div class="energy-caption">actueel vermogen</div>
+        <div id="phases" class="phase-list"></div>
+      </div>
+
+      <div class="metrics energy-costs">
+        <div class="metric">
+          <div class="metric-label">Stroom vandaag</div>
+          <div id="energyToday" class="metric-value">--</div>
+          <div id="energyTodayCost" class="car-sub">--</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Gas vandaag</div>
+          <div id="gasToday" class="metric-value">--</div>
+          <div id="gasTodayCost" class="car-sub">--</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Auto laden vandaag</div>
+          <div id="carChargeToday" class="metric-value">--</div>
+          <div id="carChargeTodaySub" class="car-sub">--</div>
+        </div>
+        <div class="metric">
+          <div class="metric-label">Deze maand</div>
+          <div id="energyMonth" class="metric-value">--</div>
+          <div id="energyMonthSub" class="car-sub">--</div>
+        </div>
+      </div>
+
+    </div>
+
+    <div class="fill-chart price-chart">
+      <div class="trend-chart-title">
+        <span>Stroomprijs per uur (all-in)</span>
+        <span id="priceChartNote">--</span>
+      </div>
+      <div id="priceChart" class="fill-chart-body"></div>
+    </div>
+
+    <div id="smartCharge" class="smart-charge">
+      <div class="smart-charge-text">
+        <div class="smart-charge-title">Slim laden ID.7</div>
+        <div id="smartChargeInfo" class="smart-charge-info">--</div>
+      </div>
+      <button id="smartChargeButton" class="smart-charge-button" type="button">Plan laden</button>
+    </div>
+
+  </article>
+
+<article class="card attention-card">
+
+    <div class="card-header">
+      <div>
+        <div class="eyebrow">Aandacht</div>
+        <h2 class="card-title">Apparaten en tijdlijn</h2>
+      </div>
+      <div id="attentionBadge" class="badge">--</div>
+    </div>
+
+    <div id="attentionDevices" class="attention-devices"></div>
+
+    <div class="trend-chart-title attention-subtitle">
+      <span>Tijdlijn</span>
+      <span id="timelineNote"></span>
+    </div>
+    <div id="timelineList" class="timeline-list"></div>
+
+  </article>
+</section>
+
+
 
 <section id="quickActions" class="quick-actions">
   <button id="cookingAction" class="quick-action cooking" type="button">
@@ -8703,79 +9921,18 @@ body::before {
 
 
 <section class="secondary-grid">
-<article class="card energy-card">
+<article class="card heating-card">
 
     <div class="card-header">
-
       <div>
-        <div class="eyebrow">
-          Energie
-        </div>
-
-        <h2 class="card-title">
-          Live verbruik
-        </h2>
+        <div class="eyebrow">Verwarming</div>
+        <h2 class="card-title">Kosten per ruimte</h2>
       </div>
-
-      <div class="badge">
-        P1
-      </div>
-
+      <div class="badge">Maand</div>
     </div>
 
-    <div>
-
-      <span
-        id="energyNow"
-        class="energy-number"
-      >
-        --
-      </span>
-
-      <span class="energy-unit">
-        kW
-      </span>
-
-    </div>
-
-    <div class="energy-caption">
-      actueel vermogen
-    </div>
-
-    <div class="metrics">
-
-      <div class="metric">
-        <div class="metric-label">
-          Vandaag
-        </div>
-
-        <div
-          id="energyToday"
-          class="metric-value"
-        >
-          --
-        </div>
-      </div>
-
-      <div class="metric">
-        <div class="metric-label">
-          Gas
-        </div>
-
-        <div
-          id="gasToday"
-          class="metric-value"
-        >
-          --
-        </div>
-      </div>
-
-    </div>
-
-    <div
-      id="phases"
-      class="phase-list"
-    ></div>
+    <div id="heatingRooms" class="heating-rooms"></div>
+    <div id="heatingNote" class="car-chart-note"></div>
 
   </article>
 
@@ -9101,7 +10258,7 @@ body::before {
   </div>
 
   <div>
-    Homey Control Center V2.21 · refresh 30 sec
+    Homey Control Center V2.22 · refresh 30 sec
   </div>
 
 </footer>
@@ -9398,6 +10555,8 @@ function renderStatus(data) {
     ) +
     "</span>" +
     "</div>";
+
+  statusHtml += wastePill(data) + travelPill(data);
 
   el(
     "statusStrip"
@@ -10485,6 +11644,248 @@ function renderClimateTrend(data) {
   node.innerHTML = svg;
 }
 
+function euro(value, decimals) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "--";
+  return "€ " + formatNumber(value, decimals === undefined ? 2 : decimals);
+}
+
+function hhmm(value) {
+  return new Date(value).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+}
+
+function renderEnergyCosts(data) {
+  var costs = (data.energy || {}).costs || {};
+  var today = costs.today || {};
+  var month = costs.month || {};
+
+  el("energyPriceBadge").textContent = costs.priceNow !== null && costs.priceNow !== undefined
+    ? "Nu " + euro(costs.priceNow, 3) + "/kWh"
+    : "Geen prijs";
+
+  el("energyTodayCost").textContent = costs.trackingSince ? euro(today.elecCost) + " incl. auto" : "kosten vanaf eerste meting";
+  el("gasTodayCost").textContent = costs.trackingSince ? euro(today.gasCost) : "--";
+  el("carChargeToday").textContent = formatNumber(today.carKwh || 0, 1) + " kWh";
+  el("carChargeTodaySub").textContent = euro(today.carCost) + " thuis geladen";
+  el("energyMonth").textContent = euro((month.elecCost || 0) + (month.gasCost || 0), 0);
+  el("energyMonthSub").textContent = formatNumber(month.elecKwh, 0) + " kWh · " + formatNumber(month.gasM3, 0) + " m³ · auto " + euro(month.carCost, 0);
+
+  renderPriceChart(costs);
+  renderSmartCharge(costs.smartCharge || {});
+}
+
+function renderPriceChart(costs) {
+  var node = el("priceChart");
+  if (!node) return;
+  var prices = costs.prices || [];
+
+  if (!prices.length) {
+    node.innerHTML = '<div class="trend-empty">Geen prijzen beschikbaar' + (costs.priceWarning ? " (" + escapeHtml(costs.priceWarning) + ")" : "") + '.</div>';
+    el("priceChartNote").textContent = "--";
+    return;
+  }
+
+  var values = prices.map(function(p) { return p.total; }).slice().sort(function(a, b) { return a - b; });
+  var low = values[Math.floor(values.length * 0.25)];
+  var high = values[Math.floor(values.length * 0.75)];
+  var maxV = Math.max.apply(null, values);
+  var minV = Math.min(0, Math.min.apply(null, values));
+
+  var W = Math.max(280, Math.round(node.clientWidth || 600));
+  var H = Math.max(100, Math.round(node.clientHeight || 120));
+  var L = 36, R = 6, T = 8, B = 18;
+  var n = prices.length;
+  var slot = (W - L - R) / n;
+  function y(v) { return T + (1 - (v - minV) / Math.max(0.01, maxV - minV)) * (H - T - B); }
+
+  var now = Date.now();
+  var plan = (costs.smartCharge || {}).plan || null;
+  var win = (costs.smartCharge || {}).window || null;
+  var mark = plan || win;
+
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="Stroomprijs per uur">';
+  [minV, (minV + maxV) / 2, maxV].forEach(function(v) {
+    svg += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,.06)"/>' +
+      '<text x="' + (L - 5) + '" y="' + (y(v) + 3) + '" fill="#8a97a8" font-size="9" text-anchor="end">' + formatNumber(v, 2) + '</text>';
+  });
+
+  prices.forEach(function(p, i) {
+    var x = L + i * slot;
+    var color = p.total <= low ? "#4ade80" : p.total >= high ? "#fb7185" : "#60a5fa";
+    var isNow = now >= p.start && now < p.start + 3600000;
+    var inMark = mark && p.start + 3600000 > mark.start && p.start < mark.end;
+    if (inMark) {
+      svg += '<rect x="' + x.toFixed(1) + '" y="' + T + '" width="' + slot.toFixed(1) + '" height="' + (H - T - B) + '" fill="rgba(74,222,128,.12)"/>';
+    }
+    svg += '<rect x="' + (x + slot * 0.15).toFixed(1) + '" y="' + y(p.total).toFixed(1) + '" width="' + (slot * 0.7).toFixed(1) +
+      '" height="' + Math.max(1, y(minV) - y(p.total)).toFixed(1) + '" rx="1.5" fill="' + color + '" opacity="' + (p.start + 3600000 < now ? 0.35 : 0.9) + '">' +
+      '<title>' + hhmm(p.start) + ': ' + euro(p.total, 3) + '/kWh</title></rect>';
+    if (isNow) {
+      svg += '<rect x="' + x.toFixed(1) + '" y="' + T + '" width="' + slot.toFixed(1) + '" height="' + (H - T - B) + '" fill="none" stroke="#fde68a" stroke-width="1.2" rx="2"/>';
+    }
+    var hour = new Date(p.start).getHours();
+    if (hour % 6 === 0) {
+      svg += '<text x="' + (x + slot / 2).toFixed(1) + '" y="' + (H - 5) + '" fill="#8a97a8" font-size="9" text-anchor="middle">' +
+        (hour === 0 && i > 0 ? "morgen" : (hour < 10 ? "0" : "") + hour + ":00") + '</text>';
+    }
+  });
+
+  svg += '</svg>';
+  node.innerHTML = svg;
+
+  var cheapest = prices.filter(function(p) { return p.start + 3600000 > now; }).sort(function(a, b) { return a.total - b.total; })[0];
+  el("priceChartNote").textContent = cheapest ? "goedkoopst " + hhmm(cheapest.start) + " · " + euro(cheapest.total, 3) : "";
+}
+
+function renderSmartCharge(advice) {
+  var info = el("smartChargeInfo");
+  var button = el("smartChargeButton");
+  if (!info || !button) return;
+
+  button.dataset.planned = advice.plan ? "1" : "0";
+  button.disabled = false;
+
+  if (!advice.available) {
+    info.textContent = advice.reason || "Niet beschikbaar.";
+    button.style.display = "none";
+    return;
+  }
+
+  button.style.display = "";
+
+  if (advice.plan) {
+    info.innerHTML = '<strong>Gepland</strong> ' + hhmm(advice.plan.start) + '–' + hhmm(advice.plan.end) +
+      ' tot ' + formatNumber(advice.plan.target, 0) + ' %' + (advice.plan.started ? ' · <strong>laadt nu</strong>' : ' · laadpaal wacht');
+    button.textContent = "Annuleren";
+    return;
+  }
+
+  if (!advice.window) {
+    info.textContent = advice.needKwh > 0.5
+      ? "Nog geen prijzen voor de komende nacht."
+      : "Accu staat al op " + formatNumber(advice.soc, 0) + " %, laden tot " + formatNumber(advice.target, 0) + " % is niet nodig.";
+    button.style.display = "none";
+    return;
+  }
+
+  var w = advice.window;
+  info.innerHTML = 'Tot ' + formatNumber(advice.target, 0) + ' %: ' + formatNumber(advice.needKwh, 1) + ' kWh (~' + formatNumber(advice.hours, 1) + ' u). ' +
+    'Goedkoopst <strong>' + hhmm(w.start) + '–' + hhmm(w.end) + '</strong> à ' + euro(w.avgPrice, 3) + ' = <strong>' + euro(w.cost) + '</strong>' +
+    (w.costNow !== null && w.costNow > w.cost ? ' (nu laden: ' + euro(w.costNow) + ')' : '');
+  button.textContent = "Plan laden";
+}
+
+function renderAttention(data) {
+  var attention = data.attention || {};
+  var battery = attention.battery || [];
+  var offline = attention.offline || [];
+  var count = battery.length + offline.length;
+
+  el("attentionBadge").textContent = count ? count + (count === 1 ? " punt" : " punten") : "Alles goed";
+
+  var html = "";
+  offline.forEach(function(item) {
+    html += '<div class="attention-item offline"><span class="attention-dot"></span><span class="attention-name">' + escapeHtml(item.name) +
+      '</span><span class="attention-value">offline</span></div>';
+  });
+  battery.forEach(function(item) {
+    html += '<div class="attention-item battery"><span class="attention-dot"></span><span class="attention-name">' + escapeHtml(item.name) +
+      '</span><span class="attention-value">' + (item.level !== null ? formatNumber(item.level, 0) + " %" : "batterij laag") + '</span></div>';
+  });
+  el("attentionDevices").innerHTML = html || '<div class="trend-empty">Geen lege batterijen of offline apparaten.</div>';
+
+  var timeline = attention.timeline || {};
+  if (!timeline.available) {
+    el("timelineNote").textContent = "";
+    el("timelineList").innerHTML = '<div class="trend-empty">Tijdlijn niet beschikbaar' +
+      (timeline.error ? ' (' + escapeHtml(timeline.error) + ')' : '') + '. Mogelijk mist de Homey-koppeling leesrecht op meldingen.</div>';
+    return;
+  }
+
+  el("timelineNote").textContent = (timeline.items || []).length + " recent";
+  el("timelineList").innerHTML = (timeline.items || []).map(function(item) {
+    var d = new Date(item.time);
+    var sameDay = d.toDateString() === new Date().toDateString();
+    return '<div class="timeline-item"><span class="timeline-time">' +
+      (sameDay ? hhmm(item.time) : d.toLocaleDateString("nl-NL", { weekday: "short" }) + " " + hhmm(item.time)) +
+      '</span><span class="timeline-text">' + escapeHtml(item.text) + '</span></div>';
+  }).join("") || '<div class="trend-empty">Geen recente meldingen.</div>';
+}
+
+function renderHeating(data) {
+  var rooms = ((data.energy || {}).costs || {}).heating || [];
+  var node = el("heatingRooms");
+  if (!node) return;
+  if (!rooms.length) {
+    node.innerHTML = '<div class="trend-empty">Nog geen metingen. De kosten worden elke 15 minuten bijgehouden.</div>';
+    el("heatingNote").textContent = "";
+    return;
+  }
+  var max = Math.max.apply(null, rooms.map(function(r) { return r.monthCost || 0; }).concat([0.01]));
+  node.innerHTML = rooms.map(function(room) {
+    return '<div class="heating-room"><div class="heating-room-head"><span>' + escapeHtml(room.room) + '</span><strong>' + euro(room.monthCost) + '</strong></div>' +
+      '<div class="bar"><div class="fill" style="width:' + Math.max(2, room.monthCost / max * 100).toFixed(0) + '%"></div></div>' +
+      '<div class="heating-room-sub">vandaag ' + formatNumber(room.todayKwh, 1) + ' kWh · ' + euro(room.todayCost) + ' · maand ' + formatNumber(room.monthKwh, 0) + ' kWh</div></div>';
+  }).join("");
+  el("heatingNote").textContent = "Op basis van gemeten vermogen x uurprijs. Airco's en kachels zonder kWh-meter zijn een benadering.";
+}
+
+function renderRain(data) {
+  var rain = data.rain || {};
+  var node = el("rainChart");
+  var message = el("rainMessage");
+  if (!node || !message) return;
+
+  if (!rain.available || !(rain.points || []).length) {
+    node.innerHTML = "";
+    return;
+  }
+
+  if (rain.firstRain) {
+    message.className = "rain-message rain";
+    message.textContent = "🌧 Buienradar: regen vanaf " + rain.firstRain.time + " (max " + formatNumber(rain.maxMm, 1) + " mm/u)";
+  } else {
+    message.className = "rain-message";
+    message.textContent = "☀️ Buienradar: de komende 2 uur droog";
+  }
+
+  var points = rain.points;
+  var W = 300, H = 46, max = Math.max(1, rain.maxMm);
+  var slot = W / points.length;
+  var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Neerslag komende 2 uur">';
+  points.forEach(function(p, i) {
+    var h = p.mm > 0 ? Math.max(2, p.mm / max * (H - 14)) : 1;
+    svg += '<rect x="' + (i * slot + 0.5).toFixed(1) + '" y="' + (H - 12 - h).toFixed(1) + '" width="' + Math.max(1, slot - 1).toFixed(1) +
+      '" height="' + h.toFixed(1) + '" rx="1" fill="' + (p.mm > 0 ? "#60a5fa" : "rgba(255,255,255,.12)") + '"><title>' + escapeHtml(p.time) + ': ' + formatNumber(p.mm, 1) + ' mm/u</title></rect>';
+    if (i % 6 === 0) {
+      svg += '<text x="' + (i * slot).toFixed(1) + '" y="' + (H - 2) + '" fill="#8a97a8" font-size="8">' + escapeHtml(p.time) + '</text>';
+    }
+  });
+  svg += '</svg>';
+  node.innerHTML = svg;
+}
+
+function wastePill(data) {
+  var items = (data.waste || {}).items || [];
+  if (!items.length) return "";
+  var todayKey = new Date().toLocaleDateString("en-CA");
+  var tomorrowKey = new Date(Date.now() + 86400000).toLocaleDateString("en-CA");
+  var next = items.filter(function(item) { return item.date >= todayKey; })[0];
+  if (!next) return "";
+  var when = next.date === todayKey ? "vandaag" : next.date === tomorrowKey ? "morgen" :
+    new Date(next.date + "T12:00:00").toLocaleDateString("nl-NL", { weekday: "short", day: "numeric", month: "short" });
+  var urgent = next.date === todayKey || next.date === tomorrowKey;
+  return '<div class="pill ' + (urgent ? "orange" : "") + '"><span>🗑</span><strong>' + escapeHtml(next.type) + '</strong><span>' + escapeHtml(when) + '</span></div>';
+}
+
+function travelPill(data) {
+  var travel = data.travel || {};
+  if (!travel.available) return "";
+  return (travel.routes || []).filter(function(route) { return !route.error; }).map(function(route) {
+    return '<div class="pill ' + (route.delayMinutes >= 10 ? "orange" : "") + '"><span>🚗</span><strong>' + escapeHtml(route.label) + ' ' +
+      route.minutes + ' min</strong>' + (route.delayMinutes > 0 ? '<span>+' + route.delayMinutes + ' file</span>' : '<span>geen file</span>') + '</div>';
+  }).join("");
+}
+
 function renderDashboard(data) {
 
   latestData =
@@ -10510,9 +11911,17 @@ function renderDashboard(data) {
 
   renderWeatherChart(data);
 
+  renderRain(data);
+
   renderHome(data);
 
   renderEnergy(data);
+
+  renderEnergyCosts(data);
+
+  renderAttention(data);
+
+  renderHeating(data);
 
   renderCar(data);
 
@@ -10795,6 +12204,21 @@ setInterval(
   1000
 );
 
+el("smartChargeButton").addEventListener("click", function() {
+  var planned = el("smartChargeButton").dataset.planned === "1";
+  if (!planned && !window.confirm("De laadpaal pauzeren en in het goedkoopste venster laten laden?")) return;
+  el("smartChargeButton").disabled = true;
+  postQuickAction("/api/action/smart-charge", { enable: !planned })
+    .then(function(result) {
+      showActionMessage(result.enabled ? "Laden gepland." : "Laadplan geannuleerd.", false);
+      setTimeout(refreshDashboard, 1200);
+    })
+    .catch(function(error) {
+      showActionMessage(error.message, true);
+      el("smartChargeButton").disabled = false;
+    });
+});
+
 var resizeTimer = null;
 window.addEventListener("resize", function() {
   clearTimeout(resizeTimer);
@@ -10802,6 +12226,7 @@ window.addEventListener("resize", function() {
     if (!latestData) return;
     renderClimateTrend(latestData);
     renderWeatherChart(latestData);
+    renderEnergyCosts(latestData);
   }, 150);
 });
 
@@ -10954,9 +12379,14 @@ export default {
     }
 
     ctx.waitUntil(
-      runCarTracker(env).catch(
-        error => console.error("Car tracker failed:", error.message)
-      )
+      Promise.all([
+        runCarTracker(env).catch(
+          error => console.error("Car tracker failed:", error.message)
+        ),
+        runEnergyJobs(env).catch(
+          error => console.error("Energy jobs failed:", error.message)
+        )
+      ])
     );
   },
 
@@ -11017,6 +12447,10 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/api/action/auto-resume") {
       return await handleAutoResumeAction(env);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/action/smart-charge") {
+      return await handleSmartChargeAction(env, request);
     }
 
     if (request.method === "POST" && url.pathname === "/api/action/comfort-boost") {
@@ -11169,6 +12603,15 @@ export default {
     ) {
 
       return await handleCar(
+        env
+      );
+    }
+
+    if (
+      url.pathname === "/api/energy/debug"
+    ) {
+
+      return await handleEnergyDebug(
         env
       );
     }

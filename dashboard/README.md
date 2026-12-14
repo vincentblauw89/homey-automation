@@ -63,6 +63,20 @@ Bronbestanden in `dashboard/assets/` (`house-bg.webp` achtergrond, `id7.webp` Au
 Na vervangen: `node tools/embed-assets.js` en `ASSET_VERSION` in `worker.js` ophogen
 (bijv. `v2`, ook in de CSS-URL's), zodat browsers de nieuwe versie laden.
 
+## Energie en extra's (V2.22)
+
+- Uurprijzen: EnergyZero (spot incl. btw) + energiebelasting 2026 + opslag
+  (Zonneplan: `ENERGY.supplierMarkupKwh` 0,0199/kWh en `supplierMarkupM3` 0,08/m³ incl. btw).
+- Cron houdt elke 15 min P1 (stroom/gas), Peblar en verwarming bij in `energy_tracker_v1`.
+- Slim laden: `ENERGY.chargerKw` (11 kW) en `readyHour` (07:00) bepalen het venster.
+- Reistijd: zet de secret `TOMTOM_API_KEY` (gratis key via developer.tomtom.com).
+  Bestemmingen in `TRAVEL_DESTINATIONS`.
+- Afvalkalender: HVC, adres in `WASTE`.
+- Controle: `/api/energy/debug` (P1, verwarmingsapparaten, laadpaalbesturing, prijzen).
+
+KV-schrijfacties per dag ca. 420 (dashboard 144, auto 96, energie 96, weer 48,
+prijzen ~30, afval 2), onder de gratis 1.000.
+
 ## Endpoints
 
 `/dashboard`, `/api/dashboard`, `/api/devices`, `/api/zones`, `/api/logic`,

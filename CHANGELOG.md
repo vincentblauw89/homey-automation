@@ -2,6 +2,27 @@
 
 All notable changes to the Homey production automation are documented here.
 
+## Home Control Center - 2.22.0 - 2026-12-13
+
+### Added
+
+- Energie: dynamische uurprijzen (EnergyZero + energiebelasting 2026 + opslag),
+  kosten van stroom, gas en thuisladen per dag en maand (cron elke 15 min,
+  KV `energy_tracker_v1`), prijsgrafiek vandaag/morgen.
+- Slim laden: goedkoopste aaneengesloten venster tot 07:00 voor laden tot de
+  laadlimiet; knop "Plan laden" pauzeert de Peblar en de cron start hem in het
+  venster (`evcharger_charging`). Annuleren geeft de laadpaal weer vrij.
+- Aandacht: lege batterijen (<= 20 %, auto uitgezonderd), offline apparaten en de
+  Homey-tijdlijn.
+- Verwarming: kosten per ruimte (gemeten vermogen x uurprijs).
+- Buienradar: neerslag komende 2 uur in de weerkaart.
+- Afvalkalender (HVC) en reistijd naar werk (TomTom, met file) als pills in de kop.
+- Endpoints `/api/energy/debug` en `POST /api/action/smart-charge`.
+
+### Changed
+
+- Kaart "Live verbruik" opgegaan in de nieuwe kaart "Energie".
+
 ## Home Control Center - 2.21.0 - 2026-12-13
 
 ### Changed
