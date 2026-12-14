@@ -82,7 +82,7 @@ const ROOMS = [
     label: "Werkkamer boven",
     heater: "e5d708e4-c33b-4a01-ab3a-87fae3dd5785",   // Werkkamer boven convector
     sensor: "7da65d15-111d-4107-817c-fadc87925fd3",   // Thermometer werkkamer boven (SNZB-02P)
-    comfort: 20.5,
+    comfort: 21.5,
     comfortVariable: "Werkkamer boven doel",          // optioneel (getal)
     morning: {                                        // ochtendverwarming (sporten)
       check: "04:00",
@@ -96,7 +96,7 @@ const ROOMS = [
     label: "Werkkamer beneden",
     heater: "c34266e0-2296-4a34-adfc-292ffad68848",   // Werkkamer beneden convector
     sensor: "fecf88b8-8ae2-46bc-942a-26b7a9408f91",   // Thermometer werkkamer beneden (SNZB-02P)
-    comfort: 20.5,
+    comfort: 21.0,
     comfortVariable: "Werkkamer beneden doel",        // optioneel (getal)
     booster: {                                        // infraroodpaneel bij opwarmen
       device: "7742cb88-8991-4c47-8cfb-fd8193233dd9", // Infraroodpaneel (Eurom Mon Soleil DSP 770)
