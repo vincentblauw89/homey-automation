@@ -239,6 +239,19 @@ All notable changes to the Homey production automation are documented here.
   "Abel handmatig op 19.0 °C gezet (was 17.0 °C); override tot 07:30".
 - Lopende overrides uit 2.3 worden automatisch overgenomen.
 
+## Eurom Werkkamers Controller - 1.4.0 - 2026-12-14
+
+### Fixed
+
+- Sensor werd onterecht als "weg" gezien ("xx min geen update"): Homey werkt
+  `lastUpdated` alleen bij als de waarde verandert, dus bij een stabiele
+  temperatuur verliep de 45-minutengrens. Nu telt de meest recente update van
+  temperatuur, luchtvochtigheid of batterij, en is de sensor pas na 3 uur zonder
+  enige update weg.
+- Ochtendverwarming (04:00, werkkamer boven) werd overgeslagen bij een verouderde
+  sensor. Nu wordt de laatste plausibele waarde gebruikt; zonder waarde gaat de
+  convector aan op zijn eigen thermostaat.
+
 ## Eurom Werkkamers Controller - 1.3.1 - 2026-11-25
 
 ### Fixed
